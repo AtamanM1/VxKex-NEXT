@@ -1,6 +1,23 @@
 #include "buildcfg.h"
 #include "kxbasep.h"
 
+// Capability SID derivation is unavailable on Windows 7.
+KXBASEAPI BOOL WINAPI Ext_DeriveCapabilitySidsFromName(
+	IN	PCWSTR	CapabilityName,
+	OUT	PSID	**CapabilityGroupSids,
+	OUT	PDWORD	CapabilityGroupSidCount,
+	OUT	PSID	**CapabilitySids,
+	OUT	PDWORD	CapabilitySidCount)
+{
+	(void) CapabilityName;
+	*CapabilityGroupSids = NULL;
+	*CapabilityGroupSidCount = 0;
+	*CapabilitySids = NULL;
+	*CapabilitySidCount = 0;
+	SetLastError(ERROR_NOT_SUPPORTED);
+	return FALSE;
+}
+
 //
 // Private structures.
 //

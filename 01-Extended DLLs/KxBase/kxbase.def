@@ -225,6 +225,7 @@ EXPORTS
 	SetHandleInformation					= Ext_SetHandleInformation
 
 	;; console.c
+	ResizePseudoConsole						= Ext_ResizePseudoConsole
 	WriteConsoleA							= Ext_WriteConsoleA
 	WriteConsoleW							= Ext_WriteConsoleW
 	GetConsoleMode							= Ext_GetConsoleMode

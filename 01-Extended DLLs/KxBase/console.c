@@ -38,6 +38,16 @@
 
 #define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x4
 
+// Windows 7 has no pseudoconsole to resize. HPCON is an opaque pointer.
+KXBASEAPI HRESULT WINAPI Ext_ResizePseudoConsole(
+	IN	PVOID	PseudoConsole,
+	IN	COORD	Size)
+{
+	(void) PseudoConsole;
+	(void) Size;
+	return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+}
+
 KXBASEAPI BOOL WINAPI Ext_WriteConsoleA(
 	IN	HANDLE	ConsoleHandle,
 	IN	PCVOID	Buffer,

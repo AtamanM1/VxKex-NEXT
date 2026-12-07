@@ -33,6 +33,7 @@ EXPORTS
 	RtlIsProcessorFeaturePresent					= KexDll.KexRtlIsProcessorFeaturePresent
 
 	ApiSetQueryApiSetPresence						= KexDll.ApiSetQueryApiSetPresence
+	IsApiSetImplemented							= KexDll.KexIsApiSetImplemented
 
 	EtwEventSetInformation							= KexDll.KexEtwEventSetInformation
 

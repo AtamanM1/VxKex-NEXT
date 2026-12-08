@@ -1,9 +1,11 @@
-name: Build Codex device auth diagnostics
+name: Build Mammoth Codex for Windows
 
 on:
   push:
     branches: [codex-device-auth-diagnostics]
-    paths: [.github/workflows/codex-device-auth-diagnostics.yml]
+    paths:
+      - .github/workflows/codex-device-auth-diagnostics.yml
+      - mammoth-handoff/codex-win7.patch
   workflow_dispatch:
 
 permissions:
@@ -19,232 +21,44 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Fetch Mammoth patch
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          path: handoff
+          persist-credentials: false
+
       - name: Fetch pinned Codex source
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           repository: openai/codex
           ref: 097a2c3a077df104c771fd85e4707ed8030b0579
+          path: source
           persist-credentials: false
 
-      - name: Add device authorization error details
+      - name: Apply Mammoth compatibility patch
+        working-directory: source
         run: |
-          git apply --check <<'PATCH'
-          diff --git a/codex-rs/login/src/device_code_auth.rs b/codex-rs/login/src/device_code_auth.rs
-          index 14a8e57..f15a780 100644
-          --- a/codex-rs/login/src/device_code_auth.rs
-          +++ b/codex-rs/login/src/device_code_auth.rs
-          @@ -76,7 +76,15 @@ async fn request_user_code(
-                   .body(body)
-                   .send()
-                   .await
-          -        .map_err(std::io::Error::other)?;
-          +        .map_err(|err| {
-          +            let mut details = format!("device code request failed: {err}");
-          +            let mut cause = std::error::Error::source(&err);
-          +            while let Some(error) = cause {
-          +                details.push_str(&format!("\nCaused by: {error}"));
-          +                cause = error.source();
-          +            }
-          +            std::io::Error::other(details)
-          +        })?;
-           
-               if !resp.status().is_success() {
-                   let status = resp.status();
-          PATCH
-          git apply <<'PATCH'
-          diff --git a/codex-rs/login/src/device_code_auth.rs b/codex-rs/login/src/device_code_auth.rs
-          index 14a8e57..f15a780 100644
-          --- a/codex-rs/login/src/device_code_auth.rs
-          +++ b/codex-rs/login/src/device_code_auth.rs
-          @@ -76,7 +76,15 @@ async fn request_user_code(
-                   .body(body)
-                   .send()
-                   .await
-          -        .map_err(std::io::Error::other)?;
-          +        .map_err(|err| {
-          +            let mut details = format!("device code request failed: {err}");
-          +            let mut cause = std::error::Error::source(&err);
-          +            while let Some(error) = cause {
-          +                details.push_str(&format!("\nCaused by: {error}"));
-          +                cause = error.source();
-          +            }
-          +            std::io::Error::other(details)
-          +        })?;
-           
-               if !resp.status().is_success() {
-                   let status = resp.status();
-          PATCH
-          git apply <<'PATCH'
-          diff --git a/codex-rs/http-client/src/client_builder.rs b/codex-rs/http-client/src/client_builder.rs
-          index 58a755a..380b027 100644
-          --- a/codex-rs/http-client/src/client_builder.rs
-          +++ b/codex-rs/http-client/src/client_builder.rs
-          @@ -195,6 +195,11 @@ impl HttpClientBuilder {
-                   request_url: &str,
-                   route_class: ClientRouteClass,
-               ) -> Result<HttpClient, BuildRouteAwareHttpClientError> {
-          +        // Diagnostic build: compare auth and first-party API requests using Rustls.
-          +        #[cfg(windows)]
-          +        if matches!(route_class, ClientRouteClass::Auth | ClientRouteClass::Api) {
-          +            self.tls_backend = TlsBackend::Rustls;
-          +        }
-                   if http_client_factory.network_policy().is_managed()
-                       || http_client_factory.protects_sensitive_headers()
-                   {
-          PATCH
-          git apply --check <<'PATCH'
-          diff --git a/codex-rs/app-server/src/request_processors/config_processor.rs b/codex-rs/app-server/src/request_processors/config_processor.rs
-          index 0a1645c..008ce90 100644
-          --- a/codex-rs/app-server/src/request_processors/config_processor.rs
-          +++ b/codex-rs/app-server/src/request_processors/config_processor.rs
-          @@ -158,7 +158,12 @@ impl ConfigRequestProcessor {
-                       .config_manager
-                       .read_requirements()
-                       .await
-          -            .map_err(map_error)?;
-          +            .map_err(|error| {
-          +                let error = map_error(error);
-          +                tracing::warn!(rpc_code = error.code, "configRequirements/read failed");
-          +                error
-          +            })?;
-          +        tracing::info!("configRequirements/read succeeded");
-                   let requirements = map_requirements_to_api(
-                       requirements,
-                       self.thread_manager.auth_manager().allowed_login_methods(),
-          diff --git a/codex-rs/exec-server/src/client/route_aware_http_client.rs b/codex-rs/exec-server/src/client/route_aware_http_client.rs
-          index e852fa8..ef9a66e 100644
-          --- a/codex-rs/exec-server/src/client/route_aware_http_client.rs
-          +++ b/codex-rs/exec-server/src/client/route_aware_http_client.rs
-          @@ -375,6 +375,21 @@ impl RouteAwareHttpRequestRunner {
-           fn log_send_error(method: &Method, error: RouteAwareRequestError) {
-               let error_is_timeout = error.is_timeout();
-               let error_is_connect = error.is_connect();
-          +    let failure_class = error.failure_class();
-          +    let mut source: Option<&(dyn std::error::Error + 'static)> = match &error {
-          +        RouteAwareRequestError::Request(request) => Some(request),
-          +        _ => Some(&error),
-          +    };
-          +    let mut os_error = None;
-          +    while let Some(cause) = source {
-          +        if let Some(code) = cause
-          +            .downcast_ref::<std::io::Error>()
-          +            .and_then(std::io::Error::raw_os_error)
-          +        {
-          +            os_error = Some(code);
-          +        }
-          +        source = cause.source();
-          +    }
-               let error = match error {
-                   RouteAwareRequestError::Request(error) => error.without_url().to_string(),
-                   error => error.to_string(),
-          @@ -383,6 +398,8 @@ fn log_send_error(method: &Method, error: RouteAwareRequestError) {
-                   http_method = method.as_str(),
-                   error_is_timeout,
-                   error_is_connect,
-          +        failure_class = ?failure_class,
-          +        os_error = ?os_error,
-                   error = %error,
-                   "http/request send failed"
-               );
-          PATCH
-          git apply <<'PATCH'
-          diff --git a/codex-rs/app-server/src/request_processors/config_processor.rs b/codex-rs/app-server/src/request_processors/config_processor.rs
-          index 0a1645c..008ce90 100644
-          --- a/codex-rs/app-server/src/request_processors/config_processor.rs
-          +++ b/codex-rs/app-server/src/request_processors/config_processor.rs
-          @@ -158,7 +158,12 @@ impl ConfigRequestProcessor {
-                       .config_manager
-                       .read_requirements()
-                       .await
-          -            .map_err(map_error)?;
-          +            .map_err(|error| {
-          +                let error = map_error(error);
-          +                tracing::warn!(rpc_code = error.code, "configRequirements/read failed");
-          +                error
-          +            })?;
-          +        tracing::info!("configRequirements/read succeeded");
-                   let requirements = map_requirements_to_api(
-                       requirements,
-                       self.thread_manager.auth_manager().allowed_login_methods(),
-          diff --git a/codex-rs/exec-server/src/client/route_aware_http_client.rs b/codex-rs/exec-server/src/client/route_aware_http_client.rs
-          index e852fa8..ef9a66e 100644
-          --- a/codex-rs/exec-server/src/client/route_aware_http_client.rs
-          +++ b/codex-rs/exec-server/src/client/route_aware_http_client.rs
-          @@ -375,6 +375,21 @@ impl RouteAwareHttpRequestRunner {
-           fn log_send_error(method: &Method, error: RouteAwareRequestError) {
-               let error_is_timeout = error.is_timeout();
-               let error_is_connect = error.is_connect();
-          +    let failure_class = error.failure_class();
-          +    let mut source: Option<&(dyn std::error::Error + 'static)> = match &error {
-          +        RouteAwareRequestError::Request(request) => Some(request),
-          +        _ => Some(&error),
-          +    };
-          +    let mut os_error = None;
-          +    while let Some(cause) = source {
-          +        if let Some(code) = cause
-          +            .downcast_ref::<std::io::Error>()
-          +            .and_then(std::io::Error::raw_os_error)
-          +        {
-          +            os_error = Some(code);
-          +        }
-          +        source = cause.source();
-          +    }
-               let error = match error {
-                   RouteAwareRequestError::Request(error) => error.without_url().to_string(),
-                   error => error.to_string(),
-          @@ -383,6 +398,8 @@ fn log_send_error(method: &Method, error: RouteAwareRequestError) {
-                   http_method = method.as_str(),
-                   error_is_timeout,
-                   error_is_connect,
-          +        failure_class = ?failure_class,
-          +        os_error = ?os_error,
-                   error = %error,
-                   "http/request send failed"
-               );
-          PATCH
-          git apply <<'PATCH'
-          diff --git a/codex-rs/http-client/src/route_aware_client_pool.rs b/codex-rs/http-client/src/route_aware_client_pool.rs
-          index df8e598..0f38f03 100644
-          --- a/codex-rs/http-client/src/route_aware_client_pool.rs
-          +++ b/codex-rs/http-client/src/route_aware_client_pool.rs
-          @@ -534,6 +534,17 @@ impl RouteAwareClientPool {
-                       .await
-                       .map_err(RouteAwareClientPoolError::BuildTask)?;
-                   }
-          +        // Mammoth diagnostic: use Rustls for delegated requests to ChatGPT on Windows.
-          +        #[cfg(windows)]
-          +        if matches!(self.route_class, ClientRouteClass::Other)
-          +            && let Ok(url) = reqwest::Url::parse(request_url)
-          +            && url.scheme() == "https"
-          +            && url.host_str() == Some("chatgpt.com")
-          +        {
-          +            let client = self.rustls_client_for_route(&route)?;
-          +            tracing::debug!("using Rustls for delegated ChatGPT HTTPS");
-          +            return Ok((route, client, SelectedTlsBackend::RustlsFallback));
-          +        }
-                   if let Some(rustls_clients) = self.rustls_clients.as_ref()
-                       && let Ok(url) = reqwest::Url::parse(request_url)
-                       && rustls_clients.requires_rustls(&url, &route)
-          PATCH
+          git config --global core.longpaths true
+          git apply --check ../handoff/mammoth-handoff/codex-win7.patch
+          git apply ../handoff/mammoth-handoff/codex-win7.patch
           git diff --check
 
       - name: Build and verify Windows executable
-        working-directory: codex-rs
+        working-directory: source/codex-rs
         run: |
-          git config --global core.longpaths true
           rustup show
           cargo build --profile dev-small --target x86_64-pc-windows-msvc -p codex-cli --bin codex
           exe=target/x86_64-pc-windows-msvc/dev-small/codex.exe
           "$exe" --version
-          "$exe" login --help
-          mkdir -p ../diagnostic
-          cp "$exe" ../diagnostic/codex.exe
-          cd ../diagnostic
+          "$exe" exec-server --help
+          mkdir -p ../../mammoth-artifact
+          cp "$exe" ../../mammoth-artifact/codex.exe
+          cd ../../mammoth-artifact
           sha256sum codex.exe > SHA256SUMS.txt
 
-      - name: Upload diagnostic executable
+      - name: Upload Mammoth executable
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: codex-work-delegated-rustls-windows-x64
-          path: diagnostic/
+          name: mammoth-codex-windows-x64
+          path: mammoth-artifact/
           if-no-files-found: error

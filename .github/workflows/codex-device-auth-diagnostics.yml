@@ -74,6 +74,24 @@ jobs:
                if !resp.status().is_success() {
                    let status = resp.status();
           PATCH
+          git apply <<'PATCH'
+          diff --git a/codex-rs/http-client/src/client_builder.rs b/codex-rs/http-client/src/client_builder.rs
+          index 58a755a..380b027 100644
+          --- a/codex-rs/http-client/src/client_builder.rs
+          +++ b/codex-rs/http-client/src/client_builder.rs
+          @@ -195,6 +195,11 @@ impl HttpClientBuilder {
+                   request_url: &str,
+                   route_class: ClientRouteClass,
+               ) -> Result<HttpClient, BuildRouteAwareHttpClientError> {
+          +        // Diagnostic build: compare auth on Windows using the Rustls transport.
+          +        #[cfg(windows)]
+          +        if matches!(route_class, ClientRouteClass::Auth) {
+          +            self.tls_backend = TlsBackend::Rustls;
+          +        }
+                   if http_client_factory.network_policy().is_managed()
+                       || http_client_factory.protects_sensitive_headers()
+                   {
+          PATCH
           git diff --check
 
       - name: Build and verify Windows executable
@@ -93,6 +111,6 @@ jobs:
       - name: Upload diagnostic executable
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: codex-device-auth-diagnostics-windows-x64
+          name: codex-device-auth-rustls-windows-x64
           path: diagnostic/
           if-no-files-found: error

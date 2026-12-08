@@ -202,6 +202,30 @@ jobs:
                    "http/request send failed"
                );
           PATCH
+          git apply <<'PATCH'
+          diff --git a/codex-rs/http-client/src/route_aware_client_pool.rs b/codex-rs/http-client/src/route_aware_client_pool.rs
+          index df8e598..0f38f03 100644
+          --- a/codex-rs/http-client/src/route_aware_client_pool.rs
+          +++ b/codex-rs/http-client/src/route_aware_client_pool.rs
+          @@ -534,6 +534,17 @@ impl RouteAwareClientPool {
+                       .await
+                       .map_err(RouteAwareClientPoolError::BuildTask)?;
+                   }
+          +        // Mammoth diagnostic: use Rustls for delegated requests to ChatGPT on Windows.
+          +        #[cfg(windows)]
+          +        if matches!(self.route_class, ClientRouteClass::Other)
+          +            && let Ok(url) = reqwest::Url::parse(request_url)
+          +            && url.scheme() == "https"
+          +            && url.host_str() == Some("chatgpt.com")
+          +        {
+          +            let client = self.rustls_client_for_route(&route)?;
+          +            tracing::debug!("using Rustls for delegated ChatGPT HTTPS");
+          +            return Ok((route, client, SelectedTlsBackend::RustlsFallback));
+          +        }
+                   if let Some(rustls_clients) = self.rustls_clients.as_ref()
+                       && let Ok(url) = reqwest::Url::parse(request_url)
+                       && rustls_clients.requires_rustls(&url, &route)
+          PATCH
           git diff --check
 
       - name: Build and verify Windows executable
@@ -221,6 +245,6 @@ jobs:
       - name: Upload diagnostic executable
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: codex-work-http-diagnostics-windows-x64
+          name: codex-work-delegated-rustls-windows-x64
           path: diagnostic/
           if-no-files-found: error

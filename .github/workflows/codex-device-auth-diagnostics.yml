@@ -1,0 +1,95 @@
+name: Build Codex device auth diagnostics
+
+on:
+  push:
+    branches: [codex-device-auth-diagnostics]
+    paths: [.github/workflows/codex-device-auth-diagnostics.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch pinned Codex source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: openai/codex
+          ref: 097a2c3a077df104c771fd85e4707ed8030b0579
+          persist-credentials: false
+
+      - name: Add device authorization error details
+        run: |
+          git apply --check <<'PATCH'
+          diff --git a/codex-rs/login/src/device_code_auth.rs b/codex-rs/login/src/device_code_auth.rs
+          index 14a8e57..f15a780 100644
+          --- a/codex-rs/login/src/device_code_auth.rs
+          +++ b/codex-rs/login/src/device_code_auth.rs
+          @@ -76,7 +76,15 @@ async fn request_user_code(
+                   .body(body)
+                   .send()
+                   .await
+          -        .map_err(std::io::Error::other)?;
+          +        .map_err(|err| {
+          +            let mut details = format!("device code request failed: {err}");
+          +            let mut cause = std::error::Error::source(&err);
+          +            while let Some(error) = cause {
+          +                details.push_str(&format!("\nCaused by: {error}"));
+          +                cause = error.source();
+          +            }
+          +            std::io::Error::other(details)
+          +        })?;
+           
+               if !resp.status().is_success() {
+                   let status = resp.status();
+          PATCH
+          git apply <<'PATCH'
+          diff --git a/codex-rs/login/src/device_code_auth.rs b/codex-rs/login/src/device_code_auth.rs
+          index 14a8e57..f15a780 100644
+          --- a/codex-rs/login/src/device_code_auth.rs
+          +++ b/codex-rs/login/src/device_code_auth.rs
+          @@ -76,7 +76,15 @@ async fn request_user_code(
+                   .body(body)
+                   .send()
+                   .await
+          -        .map_err(std::io::Error::other)?;
+          +        .map_err(|err| {
+          +            let mut details = format!("device code request failed: {err}");
+          +            let mut cause = std::error::Error::source(&err);
+          +            while let Some(error) = cause {
+          +                details.push_str(&format!("\nCaused by: {error}"));
+          +                cause = error.source();
+          +            }
+          +            std::io::Error::other(details)
+          +        })?;
+           
+               if !resp.status().is_success() {
+                   let status = resp.status();
+          PATCH
+          git diff --check
+
+      - name: Build and verify Windows executable
+        working-directory: codex-rs
+        run: |
+          rustup show
+          cargo build --locked --release --target x86_64-pc-windows-msvc -p codex-cli --bin codex
+          exe=target/x86_64-pc-windows-msvc/release/codex.exe
+          "$exe" --version
+          "$exe" login --help
+          mkdir -p ../diagnostic
+          cp "$exe" ../diagnostic/codex.exe
+          cd ../diagnostic
+          sha256sum codex.exe > SHA256SUMS.txt
+
+      - name: Upload diagnostic executable
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: codex-device-auth-diagnostics-windows-x64
+          path: diagnostic/
+          if-no-files-found: error

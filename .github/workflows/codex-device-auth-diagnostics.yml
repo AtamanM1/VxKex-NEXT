@@ -81,7 +81,7 @@ jobs:
         run: |
           git config --global core.longpaths true
           rustup show
-          cargo build --locked --release --target x86_64-pc-windows-msvc -p codex-cli --bin codex
+          cargo build --release --target x86_64-pc-windows-msvc -p codex-cli --bin codex
           exe=target/x86_64-pc-windows-msvc/release/codex.exe
           "$exe" --version
           "$exe" login --help

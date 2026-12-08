@@ -92,6 +92,116 @@ jobs:
                        || http_client_factory.protects_sensitive_headers()
                    {
           PATCH
+          git apply --check <<'PATCH'
+          diff --git a/codex-rs/app-server/src/request_processors/config_processor.rs b/codex-rs/app-server/src/request_processors/config_processor.rs
+          index 0a1645c..008ce90 100644
+          --- a/codex-rs/app-server/src/request_processors/config_processor.rs
+          +++ b/codex-rs/app-server/src/request_processors/config_processor.rs
+          @@ -158,7 +158,12 @@ impl ConfigRequestProcessor {
+                       .config_manager
+                       .read_requirements()
+                       .await
+          -            .map_err(map_error)?;
+          +            .map_err(|error| {
+          +                let error = map_error(error);
+          +                tracing::warn!(rpc_code = error.code, "configRequirements/read failed");
+          +                error
+          +            })?;
+          +        tracing::info!("configRequirements/read succeeded");
+                   let requirements = map_requirements_to_api(
+                       requirements,
+                       self.thread_manager.auth_manager().allowed_login_methods(),
+          diff --git a/codex-rs/exec-server/src/client/route_aware_http_client.rs b/codex-rs/exec-server/src/client/route_aware_http_client.rs
+          index e852fa8..ef9a66e 100644
+          --- a/codex-rs/exec-server/src/client/route_aware_http_client.rs
+          +++ b/codex-rs/exec-server/src/client/route_aware_http_client.rs
+          @@ -375,6 +375,21 @@ impl RouteAwareHttpRequestRunner {
+           fn log_send_error(method: &Method, error: RouteAwareRequestError) {
+               let error_is_timeout = error.is_timeout();
+               let error_is_connect = error.is_connect();
+          +    let failure_class = error.failure_class();
+          +    let mut source: Option<&(dyn std::error::Error + 'static)> = match &error {
+          +        RouteAwareRequestError::Request(request) => Some(request),
+          +        _ => Some(&error),
+          +    };
+          +    let mut os_error = None;
+          +    while let Some(cause) = source {
+          +        if let Some(code) = cause
+          +            .downcast_ref::<std::io::Error>()
+          +            .and_then(std::io::Error::raw_os_error)
+          +        {
+          +            os_error = Some(code);
+          +        }
+          +        source = cause.source();
+          +    }
+               let error = match error {
+                   RouteAwareRequestError::Request(error) => error.without_url().to_string(),
+                   error => error.to_string(),
+          @@ -383,6 +398,8 @@ fn log_send_error(method: &Method, error: RouteAwareRequestError) {
+                   http_method = method.as_str(),
+                   error_is_timeout,
+                   error_is_connect,
+          +        failure_class = ?failure_class,
+          +        os_error = ?os_error,
+                   error = %error,
+                   "http/request send failed"
+               );
+          PATCH
+          git apply <<'PATCH'
+          diff --git a/codex-rs/app-server/src/request_processors/config_processor.rs b/codex-rs/app-server/src/request_processors/config_processor.rs
+          index 0a1645c..008ce90 100644
+          --- a/codex-rs/app-server/src/request_processors/config_processor.rs
+          +++ b/codex-rs/app-server/src/request_processors/config_processor.rs
+          @@ -158,7 +158,12 @@ impl ConfigRequestProcessor {
+                       .config_manager
+                       .read_requirements()
+                       .await
+          -            .map_err(map_error)?;
+          +            .map_err(|error| {
+          +                let error = map_error(error);
+          +                tracing::warn!(rpc_code = error.code, "configRequirements/read failed");
+          +                error
+          +            })?;
+          +        tracing::info!("configRequirements/read succeeded");
+                   let requirements = map_requirements_to_api(
+                       requirements,
+                       self.thread_manager.auth_manager().allowed_login_methods(),
+          diff --git a/codex-rs/exec-server/src/client/route_aware_http_client.rs b/codex-rs/exec-server/src/client/route_aware_http_client.rs
+          index e852fa8..ef9a66e 100644
+          --- a/codex-rs/exec-server/src/client/route_aware_http_client.rs
+          +++ b/codex-rs/exec-server/src/client/route_aware_http_client.rs
+          @@ -375,6 +375,21 @@ impl RouteAwareHttpRequestRunner {
+           fn log_send_error(method: &Method, error: RouteAwareRequestError) {
+               let error_is_timeout = error.is_timeout();
+               let error_is_connect = error.is_connect();
+          +    let failure_class = error.failure_class();
+          +    let mut source: Option<&(dyn std::error::Error + 'static)> = match &error {
+          +        RouteAwareRequestError::Request(request) => Some(request),
+          +        _ => Some(&error),
+          +    };
+          +    let mut os_error = None;
+          +    while let Some(cause) = source {
+          +        if let Some(code) = cause
+          +            .downcast_ref::<std::io::Error>()
+          +            .and_then(std::io::Error::raw_os_error)
+          +        {
+          +            os_error = Some(code);
+          +        }
+          +        source = cause.source();
+          +    }
+               let error = match error {
+                   RouteAwareRequestError::Request(error) => error.without_url().to_string(),
+                   error => error.to_string(),
+          @@ -383,6 +398,8 @@ fn log_send_error(method: &Method, error: RouteAwareRequestError) {
+                   http_method = method.as_str(),
+                   error_is_timeout,
+                   error_is_connect,
+          +        failure_class = ?failure_class,
+          +        os_error = ?os_error,
+                   error = %error,
+                   "http/request send failed"
+               );
+          PATCH
           git diff --check
 
       - name: Build and verify Windows executable
@@ -111,6 +221,6 @@ jobs:
       - name: Upload diagnostic executable
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: codex-auth-api-rustls-windows-x64
+          name: codex-work-http-diagnostics-windows-x64
           path: diagnostic/
           if-no-files-found: error

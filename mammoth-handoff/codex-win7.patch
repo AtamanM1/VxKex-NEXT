@@ -2495,7 +2495,7 @@ new file mode 100644
 +            }
 +        };
 +        // Resume the child before writing to disk or the IPC pipe.
-+        if unsafe { ContinueDebugEvent(event.dwProcessId, event.dwThreadId, disposition as u32) } == 0 {
++        if unsafe { ContinueDebugEvent(event.dwProcessId, event.dwThreadId, disposition) } == 0 {
 +            return Err(io::Error::last_os_error()).context("Mammoth ContinueDebugEvent");
 +        }
 +        if let Some(line) = line {

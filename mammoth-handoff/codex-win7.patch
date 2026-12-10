@@ -1882,3 +1882,382 @@ diff --git a/codex-rs/windows-sandbox-rs/src/unified_exec/backends/legacy.rs b/c
              wait_handle,
              thread_handle,
              output_join,
+diff --git a/codex-rs/windows-sandbox-rs/src/wfp.rs b/codex-rs/windows-sandbox-rs/src/wfp.rs
+--- a/codex-rs/windows-sandbox-rs/src/wfp.rs
++++ b/codex-rs/windows-sandbox-rs/src/wfp.rs
+@@ -1,4 +1,5 @@
+-mod filter_specs;
++mod filter_specs;
++pub(crate) mod legacy_firewall;
+ 
+ use crate::to_wide;
+ use anyhow::Result;
+@@ -102,11 +103,12 @@
+ pub(crate) fn remove_wfp_filters() -> Result<()> {
+     // Leave time for other cleanup if a WFP policy writer holds the transaction lock.
+     let engine = Engine::open(/*transaction_wait_timeout_ms*/ 1_000)?;
+-    let mut transaction = engine.begin_transaction()?;
+-    for spec in FILTER_SPECS {
+-        delete_filter_if_present(engine.handle, &spec.key)?;
+-    }
+-    for (result, operation, missing) in [
++    let mut transaction = engine.begin_transaction()?;
++    for spec in FILTER_SPECS {
++        delete_filter_if_present(engine.handle, &spec.key)?;
++    }
++    legacy_firewall::remove(engine.handle)?;
++    for (result, operation, missing) in [
+         (
+             unsafe { FwpmSubLayerDeleteByKey0(engine.handle, &SUBLAYER_KEY) },
+             "FwpmSubLayerDeleteByKey0",
+@@ -298,12 +300,23 @@
+     spec: &FilterSpec,
+     user_condition: &UserMatchCondition,
+ ) -> Result<()> {
+-    let filter_name = to_wide(OsStr::new(spec.name));
+-    let filter_description = to_wide(OsStr::new(spec.description));
+-    let mut filter_conditions = build_conditions(spec.conditions, user_condition);
++    let mut conditions = build_conditions(spec.conditions, user_condition);
++    add_block_filter(engine, spec.key, spec.layer_key, spec.name, spec.description, &mut conditions)
++}
++
++fn add_block_filter(
++    engine: HANDLE,
++    key: GUID,
++    layer: GUID,
++    name: &str,
++    description: &str,
++    filter_conditions: &mut [FWPM_FILTER_CONDITION0],
++) -> Result<()> {
++    let filter_name = to_wide(OsStr::new(name));
++    let filter_description = to_wide(OsStr::new(description));
+     let provider_key = PROVIDER_KEY;
+     let filter = FWPM_FILTER0 {
+-        filterKey: spec.key,
++        filterKey: key,
+         displayData: FWPM_DISPLAY_DATA0 {
+             name: filter_name.as_ptr() as *mut _,
+             description: filter_description.as_ptr() as *mut _,
+@@ -311,7 +324,7 @@
+         flags: FWPM_FILTER_FLAG_PERSISTENT,
+         providerKey: &provider_key as *const _ as *mut _,
+         providerData: empty_blob(),
+-        layerKey: spec.layer_key,
++        layerKey: layer,
+         subLayerKey: SUBLAYER_KEY,
+         weight: empty_value(),
+         numFilterConditions: filter_conditions.len() as u32,
+@@ -330,7 +343,7 @@
+ 
+     let mut filter_id = 0_u64;
+     let result = unsafe { FwpmFilterAdd0(engine, &filter, null_mut(), &mut filter_id) };
+-    ensure_success(result, &format!("FwpmFilterAdd0({})", spec.name))
++    ensure_success(result, &format!("FwpmFilterAdd0({name})"))
+ }
+ 
+ /// Converts our compact condition specs into WFP filter conditions.
+diff --git a/codex-rs/windows-sandbox-rs/src/setup_provisioning/firewall.rs b/codex-rs/windows-sandbox-rs/src/setup_provisioning/firewall.rs
+--- a/codex-rs/windows-sandbox-rs/src/setup_provisioning/firewall.rs
++++ b/codex-rs/windows-sandbox-rs/src/setup_provisioning/firewall.rs
+@@ -1,7 +1,8 @@
+ use anyhow::Result;
+ use std::io::Write;
+ 
+-use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
++use windows::Win32::Foundation::E_NOINTERFACE;
++use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+ use windows::Win32::Foundation::S_OK;
+ use windows::Win32::Foundation::VARIANT_TRUE;
+ use windows::Win32::NetworkManagement::WindowsFirewall::INetFwPolicy2;
+@@ -87,7 +88,27 @@
+     }
+ }
+ 
+-pub fn ensure_offline_proxy_allowlist(
++/// Probe the actual COM interface. Only E_NOINTERFACE selects the WFP fallback.
++pub(super) fn supports_rule3() -> Result<bool> {
++    let _apartment = FirewallComApartment::initialize()?;
++    let rule: windows::core::Result<INetFwRule3> =
++        unsafe { CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER) };
++    match rule {
++        Ok(_) => Ok(true),
++        Err(error) if error.code() == E_NOINTERFACE => {
++            let policy: INetFwPolicy2 =
++                unsafe { CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER) }?;
++            ensure_local_policy_rules_take_effect(&policy)?;
++            Ok(false)
++        }
++        Err(error) => Err(anyhow::Error::new(SetupFailure::new(
++            SetupErrorCode::HelperFirewallRuleCreateOrAddFailed,
++            format!("CoCreateInstance NetFwRule failed: {error:?}"),
++        ))),
++    }
++}
++
++pub fn ensure_offline_proxy_allowlist(
+     offline_sid: &str,
+     proxy_ports: &[u16],
+     allow_local_binding: bool,
+diff --git a/codex-rs/windows-sandbox-rs/src/setup_provisioning.rs b/codex-rs/windows-sandbox-rs/src/setup_provisioning.rs
+--- a/codex-rs/windows-sandbox-rs/src/setup_provisioning.rs
++++ b/codex-rs/windows-sandbox-rs/src/setup_provisioning.rs
+@@ -839,7 +839,23 @@
+     offline_sid_str: &str,
+     log: &mut dyn Write,
+ ) -> Result<()> {
+-    let proxy_allowlist_result = firewall::ensure_offline_proxy_allowlist(
++    if !firewall::supports_rule3()? {
++        crate::wfp::legacy_firewall::install(
++            &payload.offline_username,
++            &payload.proxy_ports,
++            payload.allow_local_binding,
++        )
++        .map_err(|error| {
++            anyhow::Error::new(SetupFailure::new(
++                SetupErrorCode::HelperFirewallRuleCreateOrAddFailed,
++                format!("install legacy WFP sandbox policy failed: {error:#}"),
++            ))
++        })?;
++        log_line(log, "offline sandbox network policy installed via legacy WFP")?;
++        return Ok(());
++    }
++
++    let proxy_allowlist_result = firewall::ensure_offline_proxy_allowlist(
+         offline_sid_str,
+         &payload.proxy_ports,
+         payload.allow_local_binding,
+diff --git a/codex-rs/windows-sandbox-rs/src/wfp/legacy_firewall.rs b/codex-rs/windows-sandbox-rs/src/wfp/legacy_firewall.rs
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/windows-sandbox-rs/src/wfp/legacy_firewall.rs
+@@ -0,0 +1,230 @@
++//! Windows firewall policy for hosts where NetFwRule lacks INetFwRule3.
++
++use super::*;
++use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_BYTE_ARRAY16;
++use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_BYTE_ARRAY16_TYPE;
++use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_MATCH_NOT_EQUAL;
++use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_MATCH_RANGE;
++use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_RANGE_TYPE;
++use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_RANGE0;
++use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_V4_ADDR_AND_MASK;
++use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_V4_ADDR_MASK;
++use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_VALUE0_0;
++use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_CONDITION_IP_REMOTE_ADDRESS;
++use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_LAYER_ALE_AUTH_CONNECT_V4;
++use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_LAYER_ALE_AUTH_CONNECT_V6;
++use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4;
++use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6;
++use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmFilterCreateEnumHandle0;
++use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmFilterDestroyEnumHandle0;
++use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmFilterEnum0;
++use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::FwpmFreeMemory0;
++use windows_sys::Win32::Networking::WinSock::IPPROTO_TCP;
++use windows_sys::Win32::Networking::WinSock::IPPROTO_UDP;
++
++const FILTER_KEY_PREFIX: u128 = 0x7d673a4b_0f01_4a0f_9d2a_400800000000;
++const FILTER_NAMESPACE: GUID = GUID::from_u128(FILTER_KEY_PREFIX);
++const LOOPBACK_V4: Address = Address::V4Prefix(127, 8);
++const NON_LOOPBACK_V4: [Address; 8] = [
++    Address::V4Prefix(128, 1),
++    Address::V4Prefix(0, 2),
++    Address::V4Prefix(64, 3),
++    Address::V4Prefix(96, 4),
++    Address::V4Prefix(112, 5),
++    Address::V4Prefix(120, 6),
++    Address::V4Prefix(124, 7),
++    Address::V4Prefix(126, 8),
++];
++
++#[derive(Clone, Copy)]
++enum Address {
++    V4Prefix(u8, u32),
++    V6Loopback { exclude: bool },
++}
++
++pub(crate) fn install(
++    account: &str,
++    proxy_ports: &[u16],
++    allow_local_binding: bool,
++) -> Result<()> {
++    anyhow::ensure!(!proxy_ports.contains(&0), "invalid sandbox proxy port 0");
++    let engine = Engine::open(INFINITE)?;
++    let mut transaction = engine.begin_transaction()?;
++    ensure_provider(engine.handle)?;
++    ensure_sublayer(engine.handle)?;
++    remove(engine.handle)?;
++
++    let user = UserMatchCondition::for_account(account)?;
++    let mut next_key = 0_u32;
++    let mut block = |layer, address, protocol, ports| {
++        let key = GUID::from_u128(FILTER_KEY_PREFIX | u128::from(next_key));
++        next_key += 1;
++        add_block(engine.handle, key, layer, &user, address, protocol, ports)
++    };
++
++    for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4] {
++        for address in NON_LOOPBACK_V4 {
++            block(layer, address, None, None)?;
++        }
++    }
++    for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6] {
++        block(layer, Address::V6Loopback { exclude: true }, None, None)?;
++    }
++
++    if !allow_local_binding {
++        let blocked_ports = blocked_port_ranges(proxy_ports);
++        for (layer, loopback) in [
++            (FWPM_LAYER_ALE_AUTH_CONNECT_V4, LOOPBACK_V4),
++            (FWPM_LAYER_ALE_AUTH_CONNECT_V6, Address::V6Loopback { exclude: false }),
++        ] {
++            block(layer, loopback, Some(IPPROTO_UDP as u8), None)?;
++            for &ports in &blocked_ports {
++                block(layer, loopback, Some(IPPROTO_TCP as u8), Some(ports))?;
++            }
++        }
++    }
++
++    transaction.commit()
++}
++
++fn blocked_port_ranges(allowed: &[u16]) -> Vec<(u16, u16)> {
++    let mut allowed = allowed.to_vec();
++    allowed.sort_unstable();
++    allowed.dedup();
++
++    let mut ranges = Vec::new();
++    let mut start = 0_u32;
++    for port in allowed {
++        let port = u32::from(port);
++        if start < port {
++            ranges.push((start as u16, (port - 1) as u16));
++        }
++        start = port + 1;
++    }
++    if start <= u32::from(u16::MAX) {
++        ranges.push((start as u16, u16::MAX));
++    }
++    ranges
++}
++
++fn add_block(
++    engine: HANDLE,
++    key: GUID,
++    layer: GUID,
++    user: &UserMatchCondition,
++    address: Address,
++    protocol: Option<u8>,
++    ports: Option<(u16, u16)>,
++) -> Result<()> {
++    let mut conditions = build_conditions(&[ConditionSpec::User], user);
++    let mut address_v4;
++    let mut address_v6;
++    let (match_type, address_value) = match address {
++        Address::V4Prefix(first_octet, prefix) => {
++            address_v4 = FWP_V4_ADDR_AND_MASK {
++                addr: u32::from(first_octet) << 24,
++                mask: u32::MAX << (32 - prefix),
++            };
++            (FWP_MATCH_EQUAL, FWP_CONDITION_VALUE0 {
++                r#type: FWP_V4_ADDR_MASK,
++                Anonymous: FWP_CONDITION_VALUE0_0 { v4AddrMask: &mut address_v4 },
++            })
++        }
++        Address::V6Loopback { exclude } => {
++            address_v6 = FWP_BYTE_ARRAY16 { byteArray16: std::net::Ipv6Addr::LOCALHOST.octets() };
++            let match_type = if exclude { FWP_MATCH_NOT_EQUAL } else { FWP_MATCH_EQUAL };
++            (match_type, FWP_CONDITION_VALUE0 {
++                r#type: FWP_BYTE_ARRAY16_TYPE,
++                Anonymous: FWP_CONDITION_VALUE0_0 { byteArray16: &mut address_v6 },
++            })
++        }
++    };
++    conditions.push(FWPM_FILTER_CONDITION0 {
++        fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
++        matchType: match_type,
++        conditionValue: address_value,
++    });
++    if let Some(protocol) = protocol {
++        conditions.extend(build_conditions(&[ConditionSpec::Protocol(protocol)], user));
++    }
++    let mut port_range;
++    if let Some((low, high)) = ports {
++        let port_value = |port| FWP_VALUE0 {
++            r#type: FWP_UINT16,
++            Anonymous: FWP_VALUE0_0 { uint16: port },
++        };
++        port_range = FWP_RANGE0 { valueLow: port_value(low), valueHigh: port_value(high) };
++        conditions.push(FWPM_FILTER_CONDITION0 {
++            fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
++            matchType: FWP_MATCH_RANGE,
++            conditionValue: FWP_CONDITION_VALUE0 {
++                r#type: FWP_RANGE_TYPE,
++                Anonymous: FWP_CONDITION_VALUE0_0 { rangeValue: &mut port_range },
++            },
++        });
++    }
++
++    add_block_filter(engine, key, layer, "codex_wfp_legacy_network_block",
++        "Block sandbox-account traffic outside its configured network policy", &mut conditions)
++}
++
++pub(super) fn remove(engine: HANDLE) -> Result<()> {
++    let mut enum_handle = HANDLE::default();
++    ensure_success(
++        unsafe { FwpmFilterCreateEnumHandle0(engine, null(), &mut enum_handle) },
++        "FwpmFilterCreateEnumHandle0",
++    )?;
++    let result = collect_rule_keys(engine, enum_handle);
++    let close_result = unsafe { FwpmFilterDestroyEnumHandle0(engine, enum_handle) };
++    let keys = result?;
++    ensure_success(close_result, "FwpmFilterDestroyEnumHandle0")?;
++
++    for key in keys {
++        delete_filter_if_present(engine, &key)?;
++    }
++    Ok(())
++}
++
++fn collect_rule_keys(engine: HANDLE, enum_handle: HANDLE) -> Result<Vec<GUID>> {
++    let mut keys = Vec::new();
++    loop {
++        let mut entries = null_mut();
++        let mut count = 0;
++        ensure_success(
++            unsafe { FwpmFilterEnum0(engine, enum_handle, 256, &mut entries, &mut count) },
++            "FwpmFilterEnum0",
++        )?;
++        if count != 0 {
++            // WFP owns this batch until FwpmFreeMemory0. Retain only copied keys.
++            let entries_slice = unsafe { std::slice::from_raw_parts(entries, count as usize) };
++            for &entry in entries_slice {
++                let key = unsafe { (*entry).filterKey };
++                if key.data1 == FILTER_NAMESPACE.data1
++                    && key.data2 == FILTER_NAMESPACE.data2
++                    && key.data3 == FILTER_NAMESPACE.data3
++                    && key.data4[..4] == FILTER_NAMESPACE.data4[..4]
++                {
++                    keys.push(key);
++                }
++            }
++        }
++        unsafe { FwpmFreeMemory0((&mut entries as *mut *mut *mut FWPM_FILTER0).cast()) };
++        if count == 0 {
++            return Ok(keys);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::blocked_port_ranges;
++
++    #[test]
++    fn loopback_proxy_exceptions_cover_only_the_requested_ports() {
++        assert_eq!(blocked_port_ranges(&[]), vec![(0, 65535)]);
++        assert_eq!(
++            blocked_port_ranges(&[65535, 8081, 8080, 8080]),
++            vec![(0, 8079), (8082, 65534)]
++        );
++    }
++}

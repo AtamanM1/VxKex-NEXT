@@ -1779,3 +1779,106 @@ index 14a8e57..f15a780 100644
  
      if !resp.status().is_success() {
          let status = resp.status();
+diff --git a/codex-rs/exec-server/src/local_process.rs b/codex-rs/exec-server/src/local_process.rs
+--- a/codex-rs/exec-server/src/local_process.rs
++++ b/codex-rs/exec-server/src/local_process.rs
+@@ -387,7 +387,18 @@
+             &self.inner.credential_brokers,
+             &telemetry,
+         )
+-        .await?;
++        .await
++        .map_err(|error| {
++            #[cfg(windows)]
++            tracing::warn!(
++                rpc_code = error.code,
++                sandbox_requested = params.sandbox.is_some(),
++                managed_network_required = params.enforce_managed_network,
++                network_proxy_requested = params.network_proxy.is_some(),
++                "Mammoth: local process rejected during sandbox preparation"
++            );
++            error
++        })?;
+         #[cfg(unix)]
+         let mut prepared = prepared;
+         #[cfg(unix)]
+@@ -458,7 +469,13 @@
+                 let io_error = err
+                     .chain()
+                     .find_map(|cause| cause.downcast_ref::<std::io::Error>());
+-                let kind = match io_error.map(std::io::Error::kind) {
++                #[cfg(windows)]
++                tracing::warn!(
++                    ?sandbox,
++                    win32_error = io_error.and_then(std::io::Error::raw_os_error),
++                    "Mammoth: local process spawn failed after sandbox preparation"
++                );
++                let kind = match io_error.map(std::io::Error::kind) {
+                     Some(std::io::ErrorKind::NotFound) => ProcessStartErrorData::SpawnNotFound,
+                     Some(std::io::ErrorKind::PermissionDenied) => {
+                         ProcessStartErrorData::SpawnPermissionDenied
+@@ -1113,7 +1130,14 @@
+         );
+     }
+     async move {
+-        let exit_code = exit_rx.await.unwrap_or(-1);
++        let exit_code = exit_rx.await.unwrap_or(-1);
++        #[cfg(windows)]
++        if exit_code == 0xC000_0142_u32 as i32 {
++            tracing::warn!(
++                exit_status = "0xC0000142",
++                "Mammoth: local process exited after DLL initialization failure"
++            );
++        }
+         let wait_for_output = {
+             let mut processes = inner.processes.lock().await;
+             match processes.get_mut(&process_id) {
+diff --git a/codex-rs/windows-sandbox-rs/src/unified_exec/backends/legacy.rs b/codex-rs/windows-sandbox-rs/src/unified_exec/backends/legacy.rs
+--- a/codex-rs/windows-sandbox-rs/src/unified_exec/backends/legacy.rs
++++ b/codex-rs/windows-sandbox-rs/src/unified_exec/backends/legacy.rs
+@@ -263,7 +263,8 @@
+ 
+ #[allow(clippy::too_many_arguments)]
+ fn finalize_exit(
+-    exit_tx: oneshot::Sender<i32>,
++    exit_tx: oneshot::Sender<i32>,
++    process_id: u32,
+     process_handle: Arc<StdMutex<Option<NonOwningProcessHandle>>>,
+     thread_handle: OwnedHandle,
+     output_join: std::thread::JoinHandle<()>,
+@@ -298,7 +299,14 @@
+     if exit_code == 0 {
+         log_success(&command, logs_base_dir);
+     } else {
+-        log_failure(&command, &format!("exit code {exit_code}"), logs_base_dir);
++        log_failure(
++            &command,
++            &format!(
++                "pid={process_id} exit code {exit_code} (0x{:08X})",
++                exit_code as u32
++            ),
++            logs_base_dir,
++        );
+     }
+ }
+ 
+@@ -438,7 +446,8 @@
+     };
+     let hpc_handle = hpc.map(|hpc| Arc::new(StdMutex::new(Some(hpc))));
+ 
+-    let process_handle = Arc::new(StdMutex::new(Some(NonOwningProcessHandle(pi.hProcess))));
++    let process_id = pi.dwProcessId;
++    let process_handle = Arc::new(StdMutex::new(Some(NonOwningProcessHandle(pi.hProcess))));
+     let wait_handle = Arc::clone(&process_handle);
+     let wait_process_handle = NonOwningProcessHandle(pi.hProcess);
+     // SAFETY: Successful process creation transfers this thread handle to the wait path.
+@@ -469,7 +478,8 @@
+         drop(conpty_owner.take());
+         drop(token_handle);
+         finalize_exit(
+-            exit_tx,
++            exit_tx,
++            process_id,
+             wait_handle,
+             thread_handle,
+             output_join,

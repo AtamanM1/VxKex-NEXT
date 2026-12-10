@@ -43,20 +43,22 @@ jobs:
           git apply ../handoff/mammoth-handoff/codex-win7.patch
           git diff --check
 
-      - name: Build and verify Windows executable
+      - name: Build and verify Windows executables
         working-directory: source/codex-rs
         run: |
           rustup show
-          cargo build --profile dev-small --target x86_64-pc-windows-msvc -p codex-cli --bin codex
-          exe=target/x86_64-pc-windows-msvc/dev-small/codex.exe
+          cargo build --profile dev-small --target x86_64-pc-windows-msvc \
+            -p codex-cli -p codex-windows-sandbox --bin codex --bin codex-windows-sandbox-setup
+          bin=target/x86_64-pc-windows-msvc/dev-small
+          exe="$bin/codex.exe"
           "$exe" --version
           "$exe" exec-server --help
           mkdir -p ../../mammoth-artifact
-          cp "$exe" ../../mammoth-artifact/codex.exe
+          cp "$exe" "$bin/codex-windows-sandbox-setup.exe" ../../mammoth-artifact/
           cd ../../mammoth-artifact
-          sha256sum codex.exe > SHA256SUMS.txt
+          sha256sum codex.exe codex-windows-sandbox-setup.exe > SHA256SUMS.txt
 
-      - name: Upload Mammoth executable
+      - name: Upload Mammoth executables
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
           name: mammoth-codex-windows-x64

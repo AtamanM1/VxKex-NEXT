@@ -2275,7 +2275,7 @@ diff --git a/codex-rs/windows-sandbox-rs/src/process.rs b/codex-rs/windows-sandb
  use windows_sys::Win32::System::Threading::EXTENDED_STARTUPINFO_PRESENT;
  use windows_sys::Win32::System::Threading::PROCESS_INFORMATION;
  use windows_sys::Win32::System::Threading::STARTF_USESTDHANDLES;
-@@ -45,10 +47,14 @@
+@@ -45,10 +47,16 @@
  }
  
  /// Controls console creation for pipe-backed child processes.
@@ -2286,6 +2286,8 @@ diff --git a/codex-rs/windows-sandbox-rs/src/process.rs b/codex-rs/windows-sandb
 +pub enum ConsoleMode {
 +    Inherit,
 +    NoWindow,
++    /// Pipe-backed launch without a console.
++    Detached,
 +    /// Pipe-backed launch traced by its creating runner thread.
 +    NoWindowWithDebugger,
 +    /// Pipe-backed launch traced without attaching to a console.
@@ -2294,20 +2296,24 @@ diff --git a/codex-rs/windows-sandbox-rs/src/process.rs b/codex-rs/windows-sandb
  
  pub fn make_env_block(env: &HashMap<String, String>) -> Vec<u16> {
      let mut w: Vec<u16> = Vec::new();
-@@ -119,10 +125,15 @@
+@@ -119,10 +127,19 @@
      let cwd_wide = to_wide(cwd);
      let env_block_len = env_block.len();
      let console_flags = match (&stdio, console_mode) {
 -        (Some(_), ConsoleMode::NoWindow) => CREATE_NO_WINDOW,
 +        (Some(_), ConsoleMode::NoWindowWithDebugger) => CREATE_NO_WINDOW | DEBUG_ONLY_THIS_PROCESS,
 +        (Some(_), ConsoleMode::DetachedWithDebugger) => DETACHED_PROCESS | DEBUG_ONLY_THIS_PROCESS,
++        (Some(_), ConsoleMode::Detached) => DETACHED_PROCESS,
 +        (Some(_), ConsoleMode::NoWindow) => CREATE_NO_WINDOW,
          (Some(_), ConsoleMode::Inherit)
          | (None, ConsoleMode::Inherit)
 -        | (None, ConsoleMode::NoWindow) => 0,
 +        | (
 +            None,
-+            ConsoleMode::NoWindow | ConsoleMode::NoWindowWithDebugger | ConsoleMode::DetachedWithDebugger,
++            ConsoleMode::NoWindow
++            | ConsoleMode::Detached
++            | ConsoleMode::NoWindowWithDebugger
++            | ConsoleMode::DetachedWithDebugger,
 +        ) => 0,
      };
      let preserve_app_context = crate::app_package::current_process_has_package_identity()?;
@@ -2325,16 +2331,45 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
  #[cfg(test)]
  #[path = "win/input_loop_tests.rs"]
  mod input_loop_tests;
-@@ -242,7 +243,7 @@
+@@ -242,7 +243,36 @@
      }
  }
  
 -fn spawn_ipc_process(req: &SpawnRequest) -> Result<IpcSpawnedProcess> {
++fn needs_detached_console() -> bool {
++    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
++    use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
++    use windows_sys::Win32::System::Registry::RRF_RT_REG_SZ;
++    use windows_sys::Win32::System::Registry::RegGetValueW;
++    use windows_sys::w;
++
++    // VxKex can spoof the version APIs for the runner. Read the OS build from HKLM.
++    let mut build = [0u16; 16];
++    let mut build_bytes = std::mem::size_of_val(&build) as u32;
++    let status = unsafe {
++        RegGetValueW(
++            HKEY_LOCAL_MACHINE,
++            w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"),
++            w!("CurrentBuildNumber"),
++            RRF_RT_REG_SZ,
++            std::ptr::null_mut(),
++            build.as_mut_ptr().cast(),
++            &mut build_bytes,
++        )
++    };
++    status == ERROR_SUCCESS
++        && matches!(
++            String::from_utf16_lossy(&build[..4]).as_str(),
++            "7600" | "7601"
++        )
++        && build[4] == 0
++}
++
 +fn spawn_ipc_process(req: &SpawnRequest, trace_loader: bool) -> Result<IpcSpawnedProcess> {
      let log_dir = req.codex_home.clone();
      hide_current_user_profile_dir(req.codex_home.as_path());
      let token_mode = token_mode_for_permission_profile(
-@@ -353,15 +354,24 @@
+@@ -353,15 +383,26 @@
          } else {
              StdinMode::Closed
          };
@@ -2345,6 +2380,8 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
 +            ConsoleMode::DetachedWithDebugger
 +        } else if trace_loader {
 +            ConsoleMode::NoWindowWithDebugger
++        } else if needs_detached_console() {
++            ConsoleMode::Detached
 +        } else {
 +            ConsoleMode::NoWindow
 +        };
@@ -2363,7 +2400,7 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
              Some(log_dir.as_path()),
          )?;
          let pi = spawned_pipes.process;
-@@ -585,7 +595,8 @@
+@@ -585,7 +626,8 @@
          }
      };
  
@@ -2373,7 +2410,7 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
          Ok(value) => value,
          Err(err) => {
              let _ = send_error(
-@@ -655,7 +666,29 @@
+@@ -655,7 +697,29 @@
      );
  
      let timeout = req.timeout_ms.map(|ms| ms as u32).unwrap_or(INFINITE);

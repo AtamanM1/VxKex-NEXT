@@ -2261,3 +2261,281 @@ new file mode 100644
 +        );
 +    }
 +}
+diff --git a/codex-rs/windows-sandbox-rs/src/process.rs b/codex-rs/windows-sandbox-rs/src/process.rs
+--- a/codex-rs/windows-sandbox-rs/src/process.rs
++++ b/codex-rs/windows-sandbox-rs/src/process.rs
+@@ -30,7 +30,8 @@
+ use windows_sys::Win32::System::Pipes::CreatePipe;
+ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+ use windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT;
+-use windows_sys::Win32::System::Threading::CreateProcessAsUserW;
++use windows_sys::Win32::System::Threading::CreateProcessAsUserW;
++use windows_sys::Win32::System::Threading::DEBUG_ONLY_THIS_PROCESS;
+ use windows_sys::Win32::System::Threading::EXTENDED_STARTUPINFO_PRESENT;
+ use windows_sys::Win32::System::Threading::PROCESS_INFORMATION;
+ use windows_sys::Win32::System::Threading::STARTF_USESTDHANDLES;
+@@ -45,10 +46,12 @@
+ }
+ 
+ /// Controls console creation for pipe-backed child processes.
+-pub enum ConsoleMode {
+-    Inherit,
+-    NoWindow,
+-}
++pub enum ConsoleMode {
++    Inherit,
++    NoWindow,
++    /// Pipe-backed launch traced by its creating runner thread.
++    NoWindowWithDebugger,
++}
+ 
+ pub fn make_env_block(env: &HashMap<String, String>) -> Vec<u16> {
+     let mut w: Vec<u16> = Vec::new();
+@@ -119,10 +122,11 @@
+     let cwd_wide = to_wide(cwd);
+     let env_block_len = env_block.len();
+     let console_flags = match (&stdio, console_mode) {
+-        (Some(_), ConsoleMode::NoWindow) => CREATE_NO_WINDOW,
++        (Some(_), ConsoleMode::NoWindowWithDebugger) => CREATE_NO_WINDOW | DEBUG_ONLY_THIS_PROCESS,
++        (Some(_), ConsoleMode::NoWindow) => CREATE_NO_WINDOW,
+         (Some(_), ConsoleMode::Inherit)
+         | (None, ConsoleMode::Inherit)
+-        | (None, ConsoleMode::NoWindow) => 0,
++        | (None, ConsoleMode::NoWindow | ConsoleMode::NoWindowWithDebugger) => 0,
+     };
+     let preserve_app_context = crate::app_package::current_process_has_package_identity()?;
+     let attr_count = if stdio.is_some() { 2 } else { 1 } + u32::from(preserve_app_context);
+diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs
+--- a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs
++++ b/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs
+@@ -9,7 +9,8 @@
+ 
+ #![allow(unsafe_op_in_unsafe_fn)]
+ 
+-mod cwd_junction;
++mod cwd_junction;
++mod loader_trace;
+ #[cfg(test)]
+ #[path = "win/input_loop_tests.rs"]
+ mod input_loop_tests;
+@@ -242,7 +243,7 @@
+     }
+ }
+ 
+-fn spawn_ipc_process(req: &SpawnRequest) -> Result<IpcSpawnedProcess> {
++fn spawn_ipc_process(req: &SpawnRequest, trace_loader: bool) -> Result<IpcSpawnedProcess> {
+     let log_dir = req.codex_home.clone();
+     hide_current_user_profile_dir(req.codex_home.as_path());
+     let token_mode = token_mode_for_permission_profile(
+@@ -353,15 +354,20 @@
+         } else {
+             StdinMode::Closed
+         };
+-        let spawned_pipes: PipeSpawnHandles = spawn_process_with_pipes(
++        let console_mode = if trace_loader {
++            ConsoleMode::NoWindowWithDebugger
++        } else {
++            ConsoleMode::NoWindow
++        };
++        let spawned_pipes: PipeSpawnHandles = spawn_process_with_pipes(
+             h_token.as_handle(),
+             &req.command,
+             &effective_cwd,
+             &req.env,
+             stdin_mode,
+-            StderrMode::Separate,
+-            ConsoleMode::NoWindow,
+-            desktop,
++            StderrMode::Separate,
++            console_mode,
++            desktop,
+             Some(log_dir.as_path()),
+         )?;
+         let pi = spawned_pipes.process;
+@@ -585,7 +591,8 @@
+         }
+     };
+ 
+-    let ipc_spawn = match spawn_ipc_process(&req) {
++    let trace_loader = loader_trace::requested(&req.command, req.tty);
++    let ipc_spawn = match spawn_ipc_process(&req, trace_loader) {
+         Ok(value) => value,
+         Err(err) => {
+             let _ = send_error(
+@@ -655,7 +662,29 @@
+     );
+ 
+     let timeout = req.timeout_ms.map(|ms| ms as u32).unwrap_or(INFINITE);
+-    let wait_res = unsafe { WaitForSingleObject(pi.hProcess, timeout) };
++    if trace_loader {
++        let emit = |line: &str| {
++            let line = format!("Mammoth loader: {line}");
++            log_note(&line, log_dir);
++            if let Ok(mut writer) = pipe_write.lock() {
++                let frame = FramedMessage {
++                    version: IPC_PROTOCOL_VERSION,
++                    message: Message::Output {
++                        payload: OutputPayload {
++                            data_b64: encode_bytes(format!("{line}\n").as_bytes()),
++                            stream: OutputStream::Stderr,
++                        },
++                    },
++                };
++                let _ = write_frame(&mut *writer, &frame);
++            }
++        };
++        if let Err(error) = loader_trace::record(pi.hProcess, timeout, &emit) {
++            emit(&format!("{error:#}"));
++            return Err(error);
++        }
++    }
++    let wait_res = unsafe { WaitForSingleObject(pi.hProcess, timeout) };
+     let timed_out = wait_res == WAIT_TIMEOUT;
+     let child_stopped = if timed_out {
+         terminate_job_or_process(&job, &NonOwningProcessHandle(pi.hProcess), log_dir);
+diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win/loader_trace.rs b/codex-rs/windows-sandbox-rs/src/bin/command_runner/win/loader_trace.rs
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/windows-sandbox-rs/src/bin/command_runner/win/loader_trace.rs
+@@ -0,0 +1,141 @@
++//! Capture startup debug events for the one Mammoth sandbox diagnostic command.
++
++use anyhow::Context;
++use anyhow::Result;
++use std::io;
++use std::path::Path;
++use std::time::Duration;
++use std::time::Instant;
++use windows_sys::Win32::Foundation::CloseHandle;
++use windows_sys::Win32::Foundation::DBG_CONTINUE;
++use windows_sys::Win32::Foundation::DBG_EXCEPTION_NOT_HANDLED;
++use windows_sys::Win32::Foundation::EXCEPTION_BREAKPOINT;
++use windows_sys::Win32::Foundation::HANDLE;
++use windows_sys::Win32::System::Diagnostics::Debug::CREATE_PROCESS_DEBUG_EVENT;
++use windows_sys::Win32::System::Diagnostics::Debug::ContinueDebugEvent;
++use windows_sys::Win32::System::Diagnostics::Debug::DEBUG_EVENT;
++use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_DEBUG_EVENT;
++use windows_sys::Win32::System::Diagnostics::Debug::EXIT_PROCESS_DEBUG_EVENT;
++use windows_sys::Win32::System::Diagnostics::Debug::LOAD_DLL_DEBUG_EVENT;
++use windows_sys::Win32::System::Diagnostics::Debug::OUTPUT_DEBUG_STRING_EVENT;
++use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
++use windows_sys::Win32::System::Diagnostics::Debug::WaitForDebugEvent;
++
++pub(super) fn requested(command: &[String], tty: bool) -> bool {
++    if tty {
++        return false;
++    }
++    let Some((exe, args)) = command.split_first() else {
++        return false;
++    };
++    Path::new(exe)
++        .file_name()
++        .is_some_and(|name| name.eq_ignore_ascii_case("cmd.exe"))
++        && args == ["/d", "/c", "echo", "SANDBOX_OK"]
++}
++
++/// Run on the same thread that created the child with DEBUG_ONLY_THIS_PROCESS.
++/// Returning an error ends the runner and Windows terminates its debuggee.
++pub(super) fn record(
++    process: HANDLE,
++    timeout_ms: u32,
++    mut emit: impl FnMut(&str),
++) -> Result<()> {
++    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms.min(12_000)));
++    loop {
++        let remaining = deadline.saturating_duration_since(Instant::now());
++        anyhow::ensure!(!remaining.is_zero(), "Mammoth loader trace timed out");
++        let mut event: DEBUG_EVENT = unsafe { std::mem::zeroed() };
++        if unsafe { WaitForDebugEvent(&mut event, remaining.as_millis().max(1) as u32) } == 0 {
++            return Err(io::Error::last_os_error()).context("Mammoth WaitForDebugEvent");
++        }
++
++        let mut disposition = DBG_CONTINUE;
++        // Only read the union member corresponding to the event tag.
++        let line = unsafe {
++            match event.dwDebugEventCode {
++                CREATE_PROCESS_DEBUG_EVENT => {
++                    let info = event.u.CreateProcessInfo;
++                    if !info.hFile.is_null() {
++                        CloseHandle(info.hFile);
++                    }
++                    Some(format!(
++                        "process start pid={} image={:p}",
++                        event.dwProcessId, info.lpBaseOfImage
++                    ))
++                }
++                LOAD_DLL_DEBUG_EVENT => {
++                    let info = event.u.LoadDll;
++                    if !info.hFile.is_null() {
++                        CloseHandle(info.hFile);
++                    }
++                    Some(format!("DLL mapped at {:p}", info.lpBaseOfDll))
++                }
++                OUTPUT_DEBUG_STRING_EVENT => {
++                    let info = event.u.DebugString;
++                    let len = usize::from(info.nDebugStringLength).min(4096);
++                    Some(read_debug_string(process, info.lpDebugStringData, len, info.fUnicode != 0))
++                }
++                EXCEPTION_DEBUG_EVENT => {
++                    let info = event.u.Exception;
++                    if info.ExceptionRecord.ExceptionCode as u32 != EXCEPTION_BREAKPOINT as u32 {
++                        disposition = DBG_EXCEPTION_NOT_HANDLED;
++                    }
++                    Some(format!(
++                        "exception 0x{:08X} at {:p}, first_chance={}",
++                        info.ExceptionRecord.ExceptionCode as u32,
++                        info.ExceptionRecord.ExceptionAddress,
++                        info.dwFirstChance
++                    ))
++                }
++                EXIT_PROCESS_DEBUG_EVENT => {
++                    Some(format!("process exit 0x{:08X}", event.u.ExitProcess.dwExitCode))
++                }
++                _ => None,
++            }
++        };
++        // Resume the child before writing to disk or the IPC pipe.
++        if unsafe { ContinueDebugEvent(event.dwProcessId, event.dwThreadId, disposition as u32) } == 0 {
++            return Err(io::Error::last_os_error()).context("Mammoth ContinueDebugEvent");
++        }
++        if let Some(line) = line {
++            emit(&line);
++        }
++        if event.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT {
++            return Ok(());
++        }
++    }
++}
++
++fn read_debug_string(
++    process: HANDLE,
++    address: *mut u8,
++    len: usize,
++    unicode: bool,
++) -> String {
++    let width = if unicode { 2 } else { 1 };
++    let mut buffer = vec![0_u8; len * width];
++    let mut read = 0;
++    let ok = unsafe {
++        ReadProcessMemory(
++            process,
++            address.cast(),
++            buffer.as_mut_ptr().cast(),
++            buffer.len(),
++            &mut read,
++        )
++    };
++    if ok == 0 || read > buffer.len() {
++        return format!("cannot read debug string: {}", io::Error::last_os_error());
++    }
++    let text = if unicode {
++        let wide = buffer[..read]
++            .chunks_exact(2)
++            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
++            .collect::<Vec<_>>();
++        String::from_utf16_lossy(&wide)
++    } else {
++        String::from_utf8_lossy(&buffer[..read]).into_owned()
++    };
++    text.trim_end_matches(['\0', '\r', '\n']).to_owned()
++}

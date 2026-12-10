@@ -2264,17 +2264,18 @@ new file mode 100644
 diff --git a/codex-rs/windows-sandbox-rs/src/process.rs b/codex-rs/windows-sandbox-rs/src/process.rs
 --- a/codex-rs/windows-sandbox-rs/src/process.rs
 +++ b/codex-rs/windows-sandbox-rs/src/process.rs
-@@ -30,7 +30,8 @@
+@@ -30,7 +30,9 @@
  use windows_sys::Win32::System::Pipes::CreatePipe;
  use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
  use windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT;
 -use windows_sys::Win32::System::Threading::CreateProcessAsUserW;
 +use windows_sys::Win32::System::Threading::CreateProcessAsUserW;
 +use windows_sys::Win32::System::Threading::DEBUG_ONLY_THIS_PROCESS;
++use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
  use windows_sys::Win32::System::Threading::EXTENDED_STARTUPINFO_PRESENT;
  use windows_sys::Win32::System::Threading::PROCESS_INFORMATION;
  use windows_sys::Win32::System::Threading::STARTF_USESTDHANDLES;
-@@ -45,10 +46,12 @@
+@@ -45,10 +47,14 @@
  }
  
  /// Controls console creation for pipe-backed child processes.
@@ -2287,21 +2288,27 @@ diff --git a/codex-rs/windows-sandbox-rs/src/process.rs b/codex-rs/windows-sandb
 +    NoWindow,
 +    /// Pipe-backed launch traced by its creating runner thread.
 +    NoWindowWithDebugger,
++    /// Pipe-backed launch traced without attaching to a console.
++    DetachedWithDebugger,
 +}
  
  pub fn make_env_block(env: &HashMap<String, String>) -> Vec<u16> {
      let mut w: Vec<u16> = Vec::new();
-@@ -119,10 +122,11 @@
+@@ -119,10 +125,15 @@
      let cwd_wide = to_wide(cwd);
      let env_block_len = env_block.len();
      let console_flags = match (&stdio, console_mode) {
 -        (Some(_), ConsoleMode::NoWindow) => CREATE_NO_WINDOW,
 +        (Some(_), ConsoleMode::NoWindowWithDebugger) => CREATE_NO_WINDOW | DEBUG_ONLY_THIS_PROCESS,
++        (Some(_), ConsoleMode::DetachedWithDebugger) => DETACHED_PROCESS | DEBUG_ONLY_THIS_PROCESS,
 +        (Some(_), ConsoleMode::NoWindow) => CREATE_NO_WINDOW,
          (Some(_), ConsoleMode::Inherit)
          | (None, ConsoleMode::Inherit)
 -        | (None, ConsoleMode::NoWindow) => 0,
-+        | (None, ConsoleMode::NoWindow | ConsoleMode::NoWindowWithDebugger) => 0,
++        | (
++            None,
++            ConsoleMode::NoWindow | ConsoleMode::NoWindowWithDebugger | ConsoleMode::DetachedWithDebugger,
++        ) => 0,
      };
      let preserve_app_context = crate::app_package::current_process_has_package_identity()?;
      let attr_count = if stdio.is_some() { 2 } else { 1 } + u32::from(preserve_app_context);
@@ -2327,12 +2334,16 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
      let log_dir = req.codex_home.clone();
      hide_current_user_profile_dir(req.codex_home.as_path());
      let token_mode = token_mode_for_permission_profile(
-@@ -353,15 +354,20 @@
+@@ -353,15 +354,24 @@
          } else {
              StdinMode::Closed
          };
 -        let spawned_pipes: PipeSpawnHandles = spawn_process_with_pipes(
-+        let console_mode = if trace_loader {
++        let console_mode = if trace_loader
++            && req.command.last().is_some_and(|arg| arg == "SANDBOX_DETACHED")
++        {
++            ConsoleMode::DetachedWithDebugger
++        } else if trace_loader {
 +            ConsoleMode::NoWindowWithDebugger
 +        } else {
 +            ConsoleMode::NoWindow
@@ -2352,7 +2363,7 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
              Some(log_dir.as_path()),
          )?;
          let pi = spawned_pipes.process;
-@@ -585,7 +591,8 @@
+@@ -585,7 +595,8 @@
          }
      };
  
@@ -2362,7 +2373,7 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
          Ok(value) => value,
          Err(err) => {
              let _ = send_error(
-@@ -655,7 +662,29 @@
+@@ -655,7 +666,29 @@
      );
  
      let timeout = req.timeout_ms.map(|ms| ms as u32).unwrap_or(INFINITE);
@@ -2397,7 +2408,7 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win/loader_trace
 new file mode 100644
 --- /dev/null
 +++ b/codex-rs/windows-sandbox-rs/src/bin/command_runner/win/loader_trace.rs
-@@ -0,0 +1,295 @@
+@@ -0,0 +1,296 @@
 +//! Capture startup debug events for the one Mammoth sandbox diagnostic command.
 +
 +use anyhow::Context;
@@ -2431,7 +2442,8 @@ new file mode 100644
 +    Path::new(exe)
 +        .file_name()
 +        .is_some_and(|name| name.eq_ignore_ascii_case("cmd.exe"))
-+        && args == ["/d", "/c", "echo", "SANDBOX_OK"]
++        && (args == ["/d", "/c", "echo", "SANDBOX_OK"]
++            || args == ["/d", "/c", "echo", "SANDBOX_DETACHED"])
 +}
 +
 +/// Run on the same thread that created the child with DEBUG_ONLY_THIS_PROCESS.

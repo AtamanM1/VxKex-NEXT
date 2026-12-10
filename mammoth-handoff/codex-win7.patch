@@ -2397,7 +2397,7 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win/loader_trace
 new file mode 100644
 --- /dev/null
 +++ b/codex-rs/windows-sandbox-rs/src/bin/command_runner/win/loader_trace.rs
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,295 @@
 +//! Capture startup debug events for the one Mammoth sandbox diagnostic command.
 +
 +use anyhow::Context;
@@ -2592,6 +2592,10 @@ new file mode 100644
 +    const CONTROL_INTEGER_DEBUG: u32 = 0x0010_0013;
 +    const DEBUG_REGISTERS: u32 = 0x0010_0010;
 +
++    // Win64 GetThreadContext requires a 16-byte aligned buffer.
++    #[repr(C, align(16))]
++    struct AlignedContext(CONTEXT);
++
 +    // Locations and instruction bytes from the traced 6.1.7601.28116 kernel32.
 +    // Skip probes entirely if either the PE identity or any instruction differs.
 +    const SITES: [(usize, &[u8]); 4] = [
@@ -2642,9 +2646,10 @@ new file mode 100644
 +    }
 +
 +    pub(super) fn arm(thread: HANDLE, base: usize) -> Result<()> {
-+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
++        let mut aligned = AlignedContext(unsafe { std::mem::zeroed() });
++        let context = &mut aligned.0;
 +        context.ContextFlags = DEBUG_REGISTERS;
-+        if unsafe { GetThreadContext(thread, &mut context) } == 0 {
++        if unsafe { GetThreadContext(thread, context) } == 0 {
 +            return Err(io::Error::last_os_error()).context("get initial debug registers");
 +        }
 +        anyhow::ensure!(context.Dr7 & 0xFF == 0, "child already has debug breakpoints");
@@ -2656,7 +2661,7 @@ new file mode 100644
 +        context.Dr6 = 0;
 +        // Set local execution breakpoints, with the reserved bit 10 set.
 +        context.Dr7 = 0x455;
-+        if unsafe { SetThreadContext(thread, &context) } == 0 {
++        if unsafe { SetThreadContext(thread, context) } == 0 {
 +            return Err(io::Error::last_os_error()).context("arm kernel32 breakpoints");
 +        }
 +        Ok(())
@@ -2666,9 +2671,10 @@ new file mode 100644
 +        let Some(slot) = SITES.iter().position(|(rva, _)| base + rva == address) else {
 +            return Ok(None);
 +        };
-+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
++        let mut aligned = AlignedContext(unsafe { std::mem::zeroed() });
++        let context = &mut aligned.0;
 +        context.ContextFlags = CONTROL_INTEGER_DEBUG;
-+        if unsafe { GetThreadContext(thread, &mut context) } == 0 {
++        if unsafe { GetThreadContext(thread, context) } == 0 {
 +            return Err(io::Error::last_os_error()).context("read kernel32 breakpoint registers");
 +        }
 +        if context.Dr6 & (1 << slot) == 0 {
@@ -2681,7 +2687,7 @@ new file mode 100644
 +        context.ContextFlags = DEBUG_REGISTERS;
 +        context.Dr7 &= !(1 << (slot * 2));
 +        context.Dr6 = 0;
-+        if unsafe { SetThreadContext(thread, &context) } == 0 {
++        if unsafe { SetThreadContext(thread, context) } == 0 {
 +            return Err(io::Error::last_os_error()).context("clear kernel32 one-shot breakpoint");
 +        }
 +        Ok(Some(line))

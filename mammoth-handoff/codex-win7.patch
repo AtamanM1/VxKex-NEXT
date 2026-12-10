@@ -2397,7 +2397,7 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win/loader_trace
 new file mode 100644
 --- /dev/null
 +++ b/codex-rs/windows-sandbox-rs/src/bin/command_runner/win/loader_trace.rs
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,289 @@
 +//! Capture startup debug events for the one Mammoth sandbox diagnostic command.
 +
 +use anyhow::Context;
@@ -2442,6 +2442,10 @@ new file mode 100644
 +    mut emit: impl FnMut(&str),
 +) -> Result<()> {
 +    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms.min(12_000)));
++    #[cfg(target_arch = "x86_64")]
++    let mut primary_thread = (0, std::ptr::null_mut());
++    #[cfg(target_arch = "x86_64")]
++    let mut probe_base = None;
 +    loop {
 +        let remaining = deadline.saturating_duration_since(Instant::now());
 +        anyhow::ensure!(!remaining.is_zero(), "Mammoth loader trace timed out");
@@ -2456,6 +2460,10 @@ new file mode 100644
 +            match event.dwDebugEventCode {
 +                CREATE_PROCESS_DEBUG_EVENT => {
 +                    let info = event.u.CreateProcessInfo;
++                    #[cfg(target_arch = "x86_64")]
++                    {
++                        primary_thread = (event.dwThreadId, info.hThread);
++                    }
 +                    if !info.hFile.is_null() {
 +                        CloseHandle(info.hFile);
 +                    }
@@ -2469,7 +2477,24 @@ new file mode 100644
 +                    if !info.hFile.is_null() {
 +                        CloseHandle(info.hFile);
 +                    }
-+                    Some(format!("DLL mapped at {:p}", info.lpBaseOfDll))
++                    let mapped = format!("DLL mapped at {:p}", info.lpBaseOfDll);
++                    #[cfg(target_arch = "x86_64")]
++                    let mapped = if probe_base.is_none()
++                        && event.dwThreadId == primary_thread.0
++                        && failure_probes::matches_kernel32(process, info.lpBaseOfDll as usize)
++                    {
++                        let base = info.lpBaseOfDll as usize;
++                        match failure_probes::arm(primary_thread.1, base) {
++                            Ok(()) => {
++                                probe_base = Some(base);
++                                format!("{mapped}; armed four probes for kernel32 6.1.7601.28116")
++                            }
++                            Err(error) => format!("{mapped}; cannot arm kernel32 probes: {error:#}"),
++                        }
++                    } else {
++                        mapped
++                    };
++                    Some(mapped)
 +                }
 +                OUTPUT_DEBUG_STRING_EVENT => {
 +                    let info = event.u.DebugString;
@@ -2478,15 +2503,27 @@ new file mode 100644
 +                }
 +                EXCEPTION_DEBUG_EVENT => {
 +                    let info = event.u.Exception;
-+                    if info.ExceptionRecord.ExceptionCode as u32 != EXCEPTION_BREAKPOINT as u32 {
++                    let code = info.ExceptionRecord.ExceptionCode as u32;
++                    #[cfg(target_arch = "x86_64")]
++                    let hit = if code == 0x8000_0004 && event.dwThreadId == primary_thread.0
++                        && let Some(base) = probe_base
++                    {
++                        failure_probes::hit(
++                            primary_thread.1, base, info.ExceptionRecord.ExceptionAddress as usize,
++                        )?
++                    } else {
++                        None
++                    };
++                    #[cfg(not(target_arch = "x86_64"))]
++                    let hit: Option<String> = None;
++                    if hit.is_none() && code != EXCEPTION_BREAKPOINT as u32 {
 +                        disposition = DBG_EXCEPTION_NOT_HANDLED;
 +                    }
-+                    Some(format!(
-+                        "exception 0x{:08X} at {:p}, first_chance={}",
-+                        info.ExceptionRecord.ExceptionCode as u32,
++                    hit.or_else(|| Some(format!(
++                        "exception 0x{code:08X} at {:p}, first_chance={}",
 +                        info.ExceptionRecord.ExceptionAddress,
 +                        info.dwFirstChance
-+                    ))
++                    )))
 +                }
 +                EXIT_PROCESS_DEBUG_EVENT => {
 +                    Some(format!("process exit 0x{:08X}", event.u.ExitProcess.dwExitCode))
@@ -2539,3 +2576,125 @@ new file mode 100644
 +    };
 +    text.trim_end_matches(['\0', '\r', '\n']).to_owned()
 +}
++
++#[cfg(target_arch = "x86_64")]
++mod failure_probes {
++    use anyhow::Context;
++    use anyhow::Result;
++    use std::io;
++    use windows_sys::Win32::Foundation::HANDLE;
++    use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
++    use windows_sys::Win32::System::Diagnostics::Debug::GetThreadContext;
++    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
++    use windows_sys::Win32::System::Diagnostics::Debug::SetThreadContext;
++
++    // CONTEXT_AMD64 with the control, integer and debug-register groups.
++    const CONTROL_INTEGER_DEBUG: u32 = 0x0010_0013;
++    const DEBUG_REGISTERS: u32 = 0x0010_0010;
++
++    // Locations and instruction bytes from the traced 6.1.7601.28116 kernel32.
++    // Skip probes entirely if either the PE identity or any instruction differs.
++    const SITES: [(usize, &[u8]); 4] = [
++        (0x136ae, &[0x85, 0xc0, 0x0f, 0x88, 0x22, 0x9a, 0x02, 0x00]),
++        (0x137dc, &[0x85, 0xc0, 0x0f, 0x88, 0xc8, 0x96, 0x02, 0x00]),
++        (0x3ceac, &[0x45, 0x33, 0xc0, 0x33, 0xd2, 0x33, 0xc9, 0xff, 0x15]),
++        (0x3ceb9, &[0x32, 0xc0, 0xe9, 0x6a, 0x69, 0xfd, 0xff]),
++    ];
++
++    fn read_at(process: HANDLE, address: usize, buffer: &mut [u8]) -> bool {
++        let mut read = 0;
++        let ok = unsafe {
++            ReadProcessMemory(
++                process,
++                address as *const _,
++                buffer.as_mut_ptr().cast(),
++                buffer.len(),
++                &mut read,
++            )
++        };
++        ok != 0 && read == buffer.len()
++    }
++
++    pub(super) fn matches_kernel32(process: HANDLE, base: usize) -> bool {
++        let mut dos = [0; 64];
++        if !read_at(process, base, &mut dos) || &dos[..2] != b"MZ" {
++            return false;
++        }
++        let offset = u32::from_le_bytes(dos[60..64].try_into().unwrap()) as usize;
++        if !(64..=4096).contains(&offset) {
++            return false;
++        }
++        let mut pe = [0; 84];
++        if !read_at(process, base + offset, &mut pe)
++            || &pe[..4] != b"PE\0\0"
++            || pe[4..6] != 0x8664_u16.to_le_bytes()
++            || pe[8..12] != 0x694C_D0C1_u32.to_le_bytes()
++            || pe[24..26] != 0x020B_u16.to_le_bytes()
++            || pe[80..84] != 0x0011_F000_u32.to_le_bytes()
++        {
++            return false;
++        }
++        SITES.iter().all(|(rva, bytes)| {
++            let mut observed = [0; 12];
++            let observed = &mut observed[..bytes.len()];
++            read_at(process, base + rva, observed) && observed == *bytes
++        })
++    }
++
++    pub(super) fn arm(thread: HANDLE, base: usize) -> Result<()> {
++        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
++        context.ContextFlags = DEBUG_REGISTERS;
++        if unsafe { GetThreadContext(thread, &mut context) } == 0 {
++            return Err(io::Error::last_os_error()).context("get initial debug registers");
++        }
++        anyhow::ensure!(context.Dr7 & 0xFF == 0, "child already has debug breakpoints");
++        let [dr0, dr1, dr2, dr3] = SITES.map(|(rva, _)| (base + rva) as u64);
++        context.Dr0 = dr0;
++        context.Dr1 = dr1;
++        context.Dr2 = dr2;
++        context.Dr3 = dr3;
++        context.Dr6 = 0;
++        // Set local execution breakpoints, with the reserved bit 10 set.
++        context.Dr7 = 0x455;
++        if unsafe { SetThreadContext(thread, &context) } == 0 {
++            return Err(io::Error::last_os_error()).context("arm kernel32 breakpoints");
++        }
++        Ok(())
++    }
++
++    pub(super) fn hit(thread: HANDLE, base: usize, address: usize) -> Result<Option<String>> {
++        let Some(slot) = SITES.iter().position(|(rva, _)| base + rva == address) else {
++            return Ok(None);
++        };
++        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
++        context.ContextFlags = CONTROL_INTEGER_DEBUG;
++        if unsafe { GetThreadContext(thread, &mut context) } == 0 {
++            return Err(io::Error::last_os_error()).context("read kernel32 breakpoint registers");
++        }
++        if context.Dr6 & (1 << slot) == 0 {
++            return Ok(None);
++        }
++        let line = format!(
++            "kernel32+0x{:X} hit: eax=0x{:08X} edx=0x{:08X} r8d=0x{:08X}",
++            SITES[slot].0, context.Rax as u32, context.Rdx as u32, context.R8 as u32
++        );
++        context.ContextFlags = DEBUG_REGISTERS;
++        context.Dr7 &= !(1 << (slot * 2));
++        context.Dr6 = 0;
++        if unsafe { SetThreadContext(thread, &context) } == 0 {
++            return Err(io::Error::last_os_error()).context("clear kernel32 one-shot breakpoint");
++        }
++        Ok(Some(line))
++    }
++}
+diff --git a/codex-rs/windows-sandbox-rs/Cargo.toml b/codex-rs/windows-sandbox-rs/Cargo.toml
+--- a/codex-rs/windows-sandbox-rs/Cargo.toml
++++ b/codex-rs/windows-sandbox-rs/Cargo.toml
+@@ -69,6 +69,7 @@
+ [target.'cfg(windows)'.dependencies.windows-sys]
+ features = [
+     "Win32_Foundation",
++    "Win32_System_Kernel",
+     "Win32_System_Diagnostics_Debug",
+     "Win32_Security",
+     "Win32_Security_Authorization",

@@ -2264,18 +2264,19 @@ new file mode 100644
 diff --git a/codex-rs/windows-sandbox-rs/src/process.rs b/codex-rs/windows-sandbox-rs/src/process.rs
 --- a/codex-rs/windows-sandbox-rs/src/process.rs
 +++ b/codex-rs/windows-sandbox-rs/src/process.rs
-@@ -30,7 +30,9 @@
+@@ -30,7 +30,10 @@
  use windows_sys::Win32::System::Pipes::CreatePipe;
  use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
  use windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT;
 -use windows_sys::Win32::System::Threading::CreateProcessAsUserW;
++use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
 +use windows_sys::Win32::System::Threading::CreateProcessAsUserW;
 +use windows_sys::Win32::System::Threading::DEBUG_ONLY_THIS_PROCESS;
 +use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
  use windows_sys::Win32::System::Threading::EXTENDED_STARTUPINFO_PRESENT;
  use windows_sys::Win32::System::Threading::PROCESS_INFORMATION;
  use windows_sys::Win32::System::Threading::STARTF_USESTDHANDLES;
-@@ -45,10 +47,16 @@
+@@ -45,10 +48,18 @@
  }
  
  /// Controls console creation for pipe-backed child processes.
@@ -2292,17 +2293,22 @@ diff --git a/codex-rs/windows-sandbox-rs/src/process.rs b/codex-rs/windows-sandb
 +    NoWindowWithDebugger,
 +    /// Pipe-backed launch traced without attaching to a console.
 +    DetachedWithDebugger,
++    /// Pipe-backed launch traced with its own console.
++    NewConsoleWithDebugger,
 +}
  
  pub fn make_env_block(env: &HashMap<String, String>) -> Vec<u16> {
      let mut w: Vec<u16> = Vec::new();
-@@ -119,10 +127,19 @@
+@@ -119,10 +130,23 @@
      let cwd_wide = to_wide(cwd);
      let env_block_len = env_block.len();
      let console_flags = match (&stdio, console_mode) {
 -        (Some(_), ConsoleMode::NoWindow) => CREATE_NO_WINDOW,
 +        (Some(_), ConsoleMode::NoWindowWithDebugger) => CREATE_NO_WINDOW | DEBUG_ONLY_THIS_PROCESS,
 +        (Some(_), ConsoleMode::DetachedWithDebugger) => DETACHED_PROCESS | DEBUG_ONLY_THIS_PROCESS,
++        (Some(_), ConsoleMode::NewConsoleWithDebugger) => {
++            CREATE_NEW_CONSOLE | DEBUG_ONLY_THIS_PROCESS
++        }
 +        (Some(_), ConsoleMode::Detached) => DETACHED_PROCESS,
 +        (Some(_), ConsoleMode::NoWindow) => CREATE_NO_WINDOW,
          (Some(_), ConsoleMode::Inherit)
@@ -2313,7 +2319,8 @@ diff --git a/codex-rs/windows-sandbox-rs/src/process.rs b/codex-rs/windows-sandb
 +            ConsoleMode::NoWindow
 +            | ConsoleMode::Detached
 +            | ConsoleMode::NoWindowWithDebugger
-+            | ConsoleMode::DetachedWithDebugger,
++            | ConsoleMode::DetachedWithDebugger
++            | ConsoleMode::NewConsoleWithDebugger,
 +        ) => 0,
      };
      let preserve_app_context = crate::app_package::current_process_has_package_identity()?;
@@ -2369,21 +2376,19 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
      let log_dir = req.codex_home.clone();
      hide_current_user_profile_dir(req.codex_home.as_path());
      let token_mode = token_mode_for_permission_profile(
-@@ -353,15 +383,26 @@
+@@ -353,15 +383,24 @@
          } else {
              StdinMode::Closed
          };
 -        let spawned_pipes: PipeSpawnHandles = spawn_process_with_pipes(
-+        let console_mode = if trace_loader
-+            && req.command.last().is_some_and(|arg| arg == "SANDBOX_DETACHED")
-+        {
-+            ConsoleMode::DetachedWithDebugger
-+        } else if trace_loader {
-+            ConsoleMode::NoWindowWithDebugger
-+        } else if needs_detached_console() {
-+            ConsoleMode::Detached
-+        } else {
-+            ConsoleMode::NoWindow
++        let console_mode = match (trace_loader, req.command.last().map(String::as_str)) {
++            (true, Some("Write-Output PS_NEW_CONSOLE_OK")) => ConsoleMode::NewConsoleWithDebugger,
++            (true, Some("SANDBOX_DETACHED" | "Write-Output PS_DETACHED_OK")) => {
++                ConsoleMode::DetachedWithDebugger
++            }
++            (true, _) => ConsoleMode::NoWindowWithDebugger,
++            (false, _) if needs_detached_console() => ConsoleMode::Detached,
++            (false, _) => ConsoleMode::NoWindow,
 +        };
 +        let spawned_pipes: PipeSpawnHandles = spawn_process_with_pipes(
              h_token.as_handle(),
@@ -2400,7 +2405,7 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
              Some(log_dir.as_path()),
          )?;
          let pi = spawned_pipes.process;
-@@ -585,7 +626,8 @@
+@@ -585,7 +624,8 @@
          }
      };
  
@@ -2410,7 +2415,7 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
          Ok(value) => value,
          Err(err) => {
              let _ = send_error(
-@@ -655,7 +697,29 @@
+@@ -655,7 +695,29 @@
      );
  
      let timeout = req.timeout_ms.map(|ms| ms as u32).unwrap_or(INFINITE);
@@ -2445,7 +2450,7 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win/loader_trace
 new file mode 100644
 --- /dev/null
 +++ b/codex-rs/windows-sandbox-rs/src/bin/command_runner/win/loader_trace.rs
-@@ -0,0 +1,296 @@
+@@ -0,0 +1,306 @@
 +//! Capture startup debug events for the one Mammoth sandbox diagnostic command.
 +
 +use anyhow::Context;
@@ -2476,11 +2481,21 @@ new file mode 100644
 +    let Some((exe, args)) = command.split_first() else {
 +        return false;
 +    };
-+    Path::new(exe)
-+        .file_name()
-+        .is_some_and(|name| name.eq_ignore_ascii_case("cmd.exe"))
-+        && (args == ["/d", "/c", "echo", "SANDBOX_OK"]
-+            || args == ["/d", "/c", "echo", "SANDBOX_DETACHED"])
++    let Some(name) = Path::new(exe).file_name() else {
++        return false;
++    };
++    if name.eq_ignore_ascii_case("cmd.exe") {
++        args == ["/d", "/c", "echo", "SANDBOX_OK"]
++            || args == ["/d", "/c", "echo", "SANDBOX_DETACHED"]
++    } else {
++        name.eq_ignore_ascii_case("powershell.exe")
++            && args.len() == 5
++            && args[..4] == ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]
++            && matches!(
++                args[4].as_str(),
++                "Write-Output PS_NEW_CONSOLE_OK" | "Write-Output PS_DETACHED_OK"
++            )
++    }
 +}
 +
 +/// Run on the same thread that created the child with DEBUG_ONLY_THIS_PROCESS.

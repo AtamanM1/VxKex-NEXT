@@ -45,20 +45,30 @@ jobs:
           git diff --check
 
       - name: Build and verify the Windows 7 PowerShell host
-        shell: powershell
         working-directory: handoff
         run: |
-          $ErrorActionPreference = 'Stop'
-          $artifact = Join-Path (Split-Path -Parent (Get-Location).Path) 'mammoth-artifact'
-          New-Item -ItemType Directory -Force -Path $artifact | Out-Null
-          $exe = Join-Path $artifact 'mammoth-powershell-host.exe'
-          $automation = [System.Management.Automation.PowerShell].Assembly.Location
-          Add-Type -TypeDefinition (Get-Content 'mammoth-handoff/mammoth-powershell-host.cs' -Raw) `
-            -ReferencedAssemblies $automation -OutputAssembly $exe -OutputType ConsoleApplication
-          $output = & $exe 'Write-Output MAMMOTH_HOST_OK; exit 37'
-          if ($LASTEXITCODE -ne 37 -or $output -notcontains 'MAMMOTH_HOST_OK') {
-            throw "PowerShell host returned $LASTEXITCODE with output: $output"
-          }
+          winroot="$(cygpath -u "${SystemRoot:-${SYSTEMROOT:-C:/Windows}}")"
+          compiler="$winroot/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+          automation=("$winroot"/Microsoft.NET/assembly/GAC_MSIL/System.Management.Automation/*/System.Management.Automation.dll)
+          if [[ ! -f "$compiler" || ! -f "${automation[0]}" ]]; then
+            echo "::error::Windows PowerShell 5.1 assembly or .NET Framework compiler is missing in $winroot"
+            exit 1
+          fi
+          mkdir -p ../mammoth-artifact
+          exe=../mammoth-artifact/mammoth-powershell-host.exe
+          MSYS2_ARG_CONV_EXCL="*" "$compiler" /nologo /target:exe /platform:x64 \
+            "/out:$(cygpath -aw "$exe")" "/reference:$(cygpath -aw "${automation[0]}")" \
+            "$(cygpath -aw mammoth-handoff/mammoth-powershell-host.cs)"
+          test -s "$exe"
+          if output=$("$exe" "Write-Output MAMMOTH_HOST_OK; exit 37"); then
+            probe_status=0
+          else
+            probe_status=$?
+          fi
+          output="${output//$'\r'/}"
+          echo "PowerShell host probe exit: $probe_status"
+          echo "$output"
+          [[ "$probe_status" == 37 && "$output" == "MAMMOTH_HOST_OK" ]]
 
       - name: Build Windows command runner
         working-directory: source/codex-rs

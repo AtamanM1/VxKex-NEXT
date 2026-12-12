@@ -2405,13 +2405,35 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
      let log_dir = req.codex_home.clone();
      hide_current_user_profile_dir(req.codex_home.as_path());
      let token_mode = token_mode_for_permission_profile(
-@@ -353,15 +412,28 @@
+@@ -353,15 +412,51 @@
          } else {
              StdinMode::Closed
          };
 -        let spawned_pipes: PipeSpawnHandles = spawn_process_with_pipes(
 +        let win7_detached = !trace_loader && needs_detached_console();
-+        let host_command = win7_detached
++        // Opt in only for this exact diagnostic. Keep normal Win7 launches detached.
++        let inherit_probe = win7_detached && req.command.split_first().is_some_and(|(exe, args)| {
++            Path::new(exe)
++                .file_name()
++                .is_some_and(|name| name.eq_ignore_ascii_case("powershell.exe"))
++                && args == [
++                    "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
++                    "Write-Output PS_INHERIT_OK; exit 37",
++                ]
++        });
++        if inherit_probe {
++            use windows_sys::Win32::System::Console::GetConsoleProcessList;
++            let mut ids = [0u32; 2];
++            let count = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
++            if count == 0 {
++                anyhow::bail!("Mammoth: runner console unavailable: {}", std::io::Error::last_os_error());
++            }
++            if count != 1 || ids[0] != std::process::id() {
++                anyhow::bail!("Mammoth: refusing to inherit a shared console");
++            }
++            log_note("Mammoth: probing native PowerShell with runner console", Some(log_dir.as_path()));
++        }
++        let host_command = (win7_detached && !inherit_probe)
 +            .then(|| win7_powershell_host_command(&req.command))
 +            .flatten();
 +        let console_mode = match (trace_loader, req.command.last().map(String::as_str)) {
@@ -2420,6 +2442,7 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
 +                ConsoleMode::DetachedWithDebugger
 +            }
 +            (true, _) => ConsoleMode::NoWindowWithDebugger,
++            (false, _) if inherit_probe => ConsoleMode::Inherit,
 +            (false, _) if win7_detached => ConsoleMode::Detached,
 +            (false, _) => ConsoleMode::NoWindow,
 +        };
@@ -2439,7 +2462,7 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
              Some(log_dir.as_path()),
          )?;
          let pi = spawned_pipes.process;
-@@ -585,7 +657,8 @@
+@@ -585,7 +680,8 @@
          }
      };
  
@@ -2449,7 +2472,7 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
          Ok(value) => value,
          Err(err) => {
              let _ = send_error(
-@@ -655,7 +728,29 @@
+@@ -655,7 +751,29 @@
      );
  
      let timeout = req.timeout_ms.map(|ms| ms as u32).unwrap_or(INFINITE);

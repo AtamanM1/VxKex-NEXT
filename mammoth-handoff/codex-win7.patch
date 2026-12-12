@@ -2405,7 +2405,7 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
      let log_dir = req.codex_home.clone();
      hide_current_user_profile_dir(req.codex_home.as_path());
      let token_mode = token_mode_for_permission_profile(
-@@ -353,15 +412,59 @@
+@@ -353,15 +412,67 @@
          } else {
              StdinMode::Closed
          };
@@ -2427,6 +2427,14 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
 +            }
 +            if count != 1 || ids[0] != std::process::id() {
 +                anyhow::bail!("refusing to inherit a shared console");
++            }
++            // Only our private, non-PTY console. Configure it before PowerShell
++            // caches the code page for its redirected stdout and stderr.
++            if unsafe { windows_sys::Win32::System::Console::SetConsoleOutputCP(65001) } == 0 {
++                log_note("Mammoth: UTF-8 output unavailable", Some(log_dir.as_path()));
++            }
++            if unsafe { windows_sys::Win32::System::Console::SetConsoleCP(65001) } == 0 {
++                log_note("Mammoth: UTF-8 input unavailable", Some(log_dir.as_path()));
 +            }
 +            Ok(())
 +        };
@@ -2470,7 +2478,7 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
              Some(log_dir.as_path()),
          )?;
          let pi = spawned_pipes.process;
-@@ -585,7 +688,8 @@
+@@ -585,7 +696,8 @@
          }
      };
  
@@ -2480,7 +2488,7 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
          Ok(value) => value,
          Err(err) => {
              let _ = send_error(
-@@ -655,7 +759,29 @@
+@@ -655,7 +767,29 @@
      );
  
      let timeout = req.timeout_ms.map(|ms| ms as u32).unwrap_or(INFINITE);
@@ -2833,3 +2841,35 @@ diff --git a/codex-rs/windows-sandbox-rs/Cargo.toml b/codex-rs/windows-sandbox-r
      "Win32_System_Diagnostics_Debug",
      "Win32_Security",
      "Win32_Security_Authorization",
+diff --git a/codex-rs/windows-sandbox-rs/src/elevated/runner_client.rs b/codex-rs/windows-sandbox-rs/src/elevated/runner_client.rs
+--- a/codex-rs/windows-sandbox-rs/src/elevated/runner_client.rs
++++ b/codex-rs/windows-sandbox-rs/src/elevated/runner_client.rs
+@@ -410,7 +410,10 @@
+     let password_w = to_wide(&sandbox_creds.password);
+     let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+     si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+-    si.dwFlags = STARTF_FORCEOFFFEEDBACK;
++    // The GUI pipe runner calls AllocConsole on Windows 7. Set its initial
++    // visibility here so the console host never needs a foreground window.
++    si.dwFlags = STARTF_FORCEOFFFEEDBACK | windows_sys::Win32::System::Threading::STARTF_USESHOWWINDOW;
++    si.wShowWindow = windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE as u16;
+     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+ 
+     let previous_error_mode = unsafe { SetErrorMode(RUNNER_ERROR_MODE_FLAGS) };
+diff --git a/codex-rs/windows-sandbox-rs/src/identity.rs b/codex-rs/windows-sandbox-rs/src/identity.rs
+--- a/codex-rs/windows-sandbox-rs/src/identity.rs
++++ b/codex-rs/windows-sandbox-rs/src/identity.rs
+@@ -315,7 +315,12 @@
+     request: &SandboxSetupRequest<'_>,
+     proxy_settings_mode: crate::WindowsSandboxProxySettingsMode,
+ ) -> Result<(SandboxCreds, OfflineProxySettings)> {
+-    require_sandbox_account_with_setup(
++    // Serialize the marker read and setup within this client. A concurrent
++    // request rechecks the published marker after the first setup completes.
++    // Mismatched network settings still require the normal elevated setup.
++    static CHECK_SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
++    let _guard = CHECK_SETUP.lock().map_err(|_| anyhow::anyhow!("sandbox setup lock poisoned"))?;
++    require_sandbox_account_with_setup(
+         request,
+         proxy_settings_mode,
+         run_automatic_setup,

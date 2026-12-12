@@ -2405,7 +2405,7 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
      let log_dir = req.codex_home.clone();
      hide_current_user_profile_dir(req.codex_home.as_path());
      let token_mode = token_mode_for_permission_profile(
-@@ -353,15 +412,51 @@
+@@ -353,15 +412,60 @@
          } else {
              StdinMode::Closed
          };
@@ -2416,14 +2416,23 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
 +            Path::new(exe)
 +                .file_name()
 +                .is_some_and(|name| name.eq_ignore_ascii_case("powershell.exe"))
-+                && args == [
++                && (args == [
 +                    "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
 +                    "Write-Output PS_INHERIT_OK; exit 37",
-+                ]
++                ] || args == [
++                    "-NoProfile", "-Command", "Write-Output PS_INHERIT_OK; exit 37",
++                ])
 +        });
 +        if inherit_probe {
++            use windows_sys::Win32::System::Console::AllocConsole;
 +            use windows_sys::Win32::System::Console::GetConsoleProcessList;
-+            let mut ids = [0u32; 2];
++            // This GUI runner handles one request. Windows releases the new console
++            // when the runner and its child exit. Never attach to a user's console.
++            if unsafe { AllocConsole() } == 0 {
++                let err = std::io::Error::last_os_error();
++                anyhow::bail!("Mammoth: runner AllocConsole failed: {err}");
++            }
+++            let mut ids = [0u32; 2];
 +            let count = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
 +            if count == 0 {
 +                anyhow::bail!("Mammoth: runner console unavailable: {}", std::io::Error::last_os_error());
@@ -2431,7 +2440,7 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
 +            if count != 1 || ids[0] != std::process::id() {
 +                anyhow::bail!("Mammoth: refusing to inherit a shared console");
 +            }
-+            log_note("Mammoth: probing native PowerShell with runner console", Some(log_dir.as_path()));
++            log_note("Mammoth: AllocConsole OK, probing native PowerShell with isolated runner console", Some(log_dir.as_path()));
 +        }
 +        let host_command = (win7_detached && !inherit_probe)
 +            .then(|| win7_powershell_host_command(&req.command))
@@ -2462,7 +2471,7 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
              Some(log_dir.as_path()),
          )?;
          let pi = spawned_pipes.process;
-@@ -585,7 +680,8 @@
+@@ -585,7 +689,8 @@
          }
      };
  
@@ -2472,7 +2481,7 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
          Ok(value) => value,
          Err(err) => {
              let _ = send_error(
-@@ -655,7 +751,29 @@
+@@ -655,7 +760,29 @@
      );
  
      let timeout = req.timeout_ms.map(|ms| ms as u32).unwrap_or(INFINITE);

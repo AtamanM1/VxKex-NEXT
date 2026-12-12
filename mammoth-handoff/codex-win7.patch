@@ -2432,7 +2432,7 @@ diff --git a/codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs b/codex-r
 +                let err = std::io::Error::last_os_error();
 +                anyhow::bail!("Mammoth: runner AllocConsole failed: {err}");
 +            }
-++            let mut ids = [0u32; 2];
++            let mut ids = [0u32; 2];
 +            let count = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) };
 +            if count == 0 {
 +                anyhow::bail!("Mammoth: runner console unavailable: {}", std::io::Error::last_os_error());
